@@ -1,10 +1,10 @@
 === AIWAF ===
-Contributors: aayushgauba
+Contributors: agauba
 Tags: firewall, security, waf, brute force, rate limiting
 Requires at least: 6.6
 Tested up to: 7.2
 Requires PHP: 8.3
-Stable tag: 1.0.0
+Stable tag: 1.0.1
 License: GPL-3.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -60,6 +60,9 @@ The plugin contacts outside services only when an administrator turns the featur
 * **Email.** Alerts go through WordPress's own mailer, to the site's administration address.
 
 == Changelog ==
+
+= 1.0.1 =
+* Corrected the contributor username.
 
 = 1.0.0 =
 * First public version.

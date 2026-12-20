@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AIWAF
  * Description: Monitor and filter requests with the AIWAF PHP firewall.
- * Version: 1.0.0
+ * Version: 1.0.1
  * Requires at least: 6.6
  * Requires PHP: 8.3
  * Author: Aayush Gauba
