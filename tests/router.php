@@ -1,0 +1,106 @@
+<?php
+// Only started by run.py in a disposable document root.
+if (PHP_SAPI !== 'cli-server' || !getenv('AIWAF_TEST_URL')) exit;
+define('ABSPATH', getcwd() . '/');
+define('WP_CONTENT_DIR', ABSPATH . 'wp-content');
+define('DAY_IN_SECONDS', 86400);
+$scenario = $_SERVER['HTTP_SCENARIO'] ?? 'request';
+if ($scenario === 'bypass') define('AIWAF_WP_BYPASS', true);
+function wp_die($text, $title, $args) { http_response_code($args['response']); exit($text); }
+define('AIWAF_WP_DATA_DIR', in_array($scenario, ['unsafe','failed'], true) ? ABSPATH : dirname(getcwd()) . '/state');
+foreach ((require __DIR__ . '/cases.php')['files'] as $file) {
+    if (!is_dir(dirname(ABSPATH . $file))) mkdir(dirname(ABSPATH . $file), 0700, true);
+    touch(ABSPATH . $file);
+}
+$_SERVER['REMOTE_ADDR'] = '203.0.113.' . (int) ($_SERVER['HTTP_CLIENT_ID'] ?? 200);
+$settings = ['profile' => $_SERVER['HTTP_PROFILE'] ?? 'monitor',
+             'training' => in_array($scenario, ['cron', 'record'], true)];
+if ($scenario === 'unsafe') $settings['profile'] = 'monitor';
+if ($scenario === 'exceptions') $settings['exceptions'] = ['/allowed'=>['ip_keyword_block']];
+if ($scenario === 'disabled') $settings['disabled'] = ['ip_keyword_block'];
+function wp_salt($scheme) { return 'fixture'; }
+function get_current_blog_id() { return 1; }
+function register_deactivation_hook($file, $callback) { $GLOBALS['deactivate'] = $callback; }
+function get_option($name, $default = false) {
+    return $name === 'aiwaf_wp_settings' ? $GLOBALS['settings'] : $default;
+}
+function update_option($name, $value, $autoload = null) { $GLOBALS['saved'][$name] = $value; }
+function add_action($hook, $callback, ...$args) { $GLOBALS['hooks'][$hook][] = $callback; }
+function do_action($hook) { foreach ($GLOBALS['hooks'][$hook] ?? [] as $cb) $cb(); }
+function apply_filters($hook, $value) {
+    if ($hook === 'aiwaf_wp_config' && $GLOBALS['scenario'] === 'rate') {
+        $value['rate_limiting']['max_requests'] = 1;
+    }
+    return $value;
+}
+function is_admin() { return true; }
+function is_user_logged_in() { return !empty($_SERVER['HTTP_LOGGED_IN']); }
+function current_user_can($cap, $id = null) {
+    return ($cap === 'manage_options' && $GLOBALS['scenario'] !== 'subscriber')
+        || ($cap === 'edit_post' && $id === 12 && $GLOBALS['scenario'] !== 'no-edit');
+}
+function wp_verify_nonce($nonce, $action) { return $nonce === 'abc123' && $action === 'wp_rest'; }
+function wp_schedule_event($time, $interval, $hook) { $GLOBALS['schedule'][] = [$interval, $hook]; }
+function wp_next_scheduled($hook) { return !empty($GLOBALS['schedule']); }
+function wp_clear_scheduled_hook($hook) { $GLOBALS['schedule'] = []; }
+function add_options_page($title, $name, $cap, $slug, $callback) { $GLOBALS['page'] = $callback; }
+function register_setting($group, $name, $args) { $GLOBALS['sanitize'] = $args['sanitize_callback']; }
+function esc_html($text) { return htmlspecialchars((string)$text, ENT_QUOTES); }
+// Translation functions: English, as WordPress returns without a translation.
+function __($text, $domain = 'default') { return $text; }
+function _n($single, $plural, $number, $domain = 'default') { return $number == 1 ? $single : $plural; }
+function esc_html__($text, $domain = 'default') { return esc_html($text); }
+function esc_html_e($text, $domain = 'default') { echo esc_html($text); }
+function esc_attr__($text, $domain = 'default') { return esc_attr($text); }
+function esc_attr_e($text, $domain = 'default') { echo esc_attr($text); }
+function number_format_i18n($number, $decimals = 0) { return number_format((float)$number, $decimals); }
+function esc_attr($text) { return esc_html($text); }
+function esc_url($url) { return htmlspecialchars((string)$url, ENT_QUOTES); }
+function checked($a, $b = true, $display = true) { $r = $a == $b ? 'checked' : ''; if ($display) echo $r; return $r; }
+function selected($a, $b = true, $display = true) { $r = $a == $b ? 'selected' : ''; if ($display) echo $r; return $r; }
+function wp_unslash($s) { return $s; }
+function sanitize_text_field($s) { return trim((string)$s); }
+function sanitize_key($s) { return preg_replace('/[^a-z0-9_\-]/', '', strtolower((string)$s)); }
+function absint($n) { return abs((int)$n); }
+function wp_kses($s, $allowed) { return (string)$s; }
+function wp_parse_url($url, $component = -1) { return parse_url((string)$url, $component); }
+function wp_strip_all_tags($s) { return trim(strip_tags((string)$s)); }
+function admin_url($s) { return '/wp-admin/'.$s; }
+function wp_create_nonce($s) { return 'nonce'; }
+function wp_nonce_field($s) { echo 'nonce'; }
+function settings_fields($group) { echo 'settings-' . $group; }
+function submit_button() { echo 'Save changes'; }
+
+require ABSPATH . 'aiwaf/aiwaf.php';
+do_action('plugins_loaded');
+if (in_array($scenario, ['bypass','unsafe'], true)) {
+    do_action('admin_notices');
+    return;
+}
+if (empty($hooks['init'])) throw new RuntimeException('Missing protection hook');
+if ($scenario === 'cron') {
+    do_action('update_option_aiwaf_wp_settings');
+    $before = $schedule;
+    do_action('aiwaf_wp_training');
+    $deactivate();
+    echo json_encode([$before, $schedule, $saved['aiwaf_wp_last_training']]);
+    return;
+}
+if ($scenario === 'sanitize') {
+    do_action('admin_init');
+    echo json_encode([$sanitize(['profile'=>'bad']), $sanitize(['profile'=>'strict','training'=>'1'])]);
+    return;
+}
+if (in_array($scenario, ['admin', 'subscriber'], true)) {
+    do_action('admin_menu');
+    $page();
+    return;
+}
+do_action('init');
+do_action('shutdown');
+if ($scenario === 'record') {
+    do_action('shutdown');
+    echo count(file(AIWAF_WP_DATA_DIR . '/aiwaf_access.log'));
+    return;
+}
+echo 'allowed';

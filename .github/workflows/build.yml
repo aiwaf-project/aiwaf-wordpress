@@ -1,0 +1,97 @@
+# Builds the installable plugin ZIP (aiwaf.zip, with an aiwaf/ folder inside).
+# Every push and pull request: test the plugin and keep the ZIP as a workflow artifact.
+# A pushed tag such as v0.4.0: also check the version fields match and attach the ZIP to a GitHub release.
+name: Build plugin ZIP
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      aiwaf_php_ref:
+        description: aiwaf-php tag to bundle (default below)
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  # The aiwaf-php release bundled into the plugin. Raise it when a new library release is wanted.
+  AIWAF_PHP_REF: ${{ inputs.aiwaf_php_ref || 'v1.5.0' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out aiwaf-php
+        uses: actions/checkout@v4
+        with:
+          repository: aiwaf-project/aiwaf-php
+          ref: ${{ env.AIWAF_PHP_REF }}
+          path: aiwaf-php
+          # Full history with tags: build.py checks the country database against the tagged copy.
+          fetch-depth: 0
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: pdo_sqlite, apcu
+          tools: composer:v2
+          coverage: none
+
+      - name: Install aiwaf-php dependencies
+        working-directory: aiwaf-php
+        run: composer install --no-interaction --no-progress
+
+      - name: Check version fields
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          header=$(sed -n 's/^ \* Version: *//p' aiwaf.php)
+          stable=$(sed -n 's/^Stable tag: *//p' readme.txt)
+          echo "tag=$tag header=$header stable=$stable"
+          if [ "$tag" != "$header" ] || [ "$tag" != "$stable" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME must match Version in aiwaf.php ($header) and Stable tag in readme.txt ($stable)"
+            exit 1
+          fi
+
+      # Runs the plugin's unit tests, builds dist/aiwaf.zip and tests the built ZIP over HTTP.
+      - name: Test and build
+        env:
+          AIWAF_PHP_DIR: ${{ github.workspace }}/aiwaf-php
+        run: python3 tests/run.py wordpress
+
+      - name: Check the ZIP
+        run: |
+          unzip -l dist/aiwaf.zip | tail -1
+          unzip -Z1 dist/aiwaf.zip | grep -qx 'aiwaf/aiwaf.php'
+          if unzip -Z1 dist/aiwaf.zip | grep -vq '^aiwaf/'; then echo "::error::Files outside aiwaf/"; exit 1; fi
+          if unzip -Z1 dist/aiwaf.zip | grep -q '\.mmdb$'; then echo "::error::Country database is in the ZIP"; exit 1; fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aiwaf
+          path: dist/aiwaf.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: aiwaf
+      - name: Attach the ZIP to a GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" aiwaf.zip --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --generate-notes \
+            || gh release upload "$GITHUB_REF_NAME" aiwaf.zip --repo "$GITHUB_REPOSITORY" --clobber

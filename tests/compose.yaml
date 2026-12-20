@@ -1,0 +1,50 @@
+services:
+  db:
+    image: mariadb:11
+    environment:
+      MARIADB_RANDOM_ROOT_PASSWORD: "yes"
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: isolated-test
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      retries: 45
+      timeout: 5s
+  web:
+    image: wordpress:php8.3-apache
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1::80"
+    environment: &wordpress
+      WORDPRESS_DB_HOST: db
+      AIWAF_ERROR_LOG: "1"
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: isolated-test
+      WORDPRESS_CONFIG_EXTRA: |
+        define('DISABLE_WP_CRON', true);
+        define('WP_HTTP_BLOCK_EXTERNAL', true);
+        // The marker file switches to the default data folder under uploads.
+        if (!is_file('/tmp/aiwaf-use-default')) define('AIWAF_WP_DATA_DIR', '/tmp/aiwaf-data');
+        define('FS_METHOD', 'direct');
+        // Requests for network.test reach the subdirectory network the tests convert the site into.
+        if (($$_SERVER['HTTP_HOST'] ?? '') === 'network.test' && !defined('MULTISITE')) {
+          define('MULTISITE', true);
+          define('SUBDOMAIN_INSTALL', false);
+          define('DOMAIN_CURRENT_SITE', 'network.test');
+          define('PATH_CURRENT_SITE', '/');
+          define('SITE_ID_CURRENT_SITE', 1);
+          define('BLOG_ID_CURRENT_SITE', 1);
+        }
+
+
+  cli:
+    image: wordpress:cli-php8.3
+    profiles: [tools]
+    entrypoint: ["php", "-d", "memory_limit=512M", "/usr/local/bin/wp"]
+    user: "33:33"
+    volumes_from: [web]
+    environment: *wordpress
