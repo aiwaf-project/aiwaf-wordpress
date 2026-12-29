@@ -77,6 +77,31 @@ function parseCidrLines(string $raw): array
 }
 
 /**
+ * Keep only what the trusted proxy setting supports: "default", "cloudflare", IP addresses and
+ * CIDR ranges, comma-separated.
+ */
+function sanitizeProxies(string $raw): string
+{
+    $out = [];
+    foreach (preg_split('/[\s,]+/', sanitize_text_field($raw)) ?: [] as $entry) {
+        $entry = strtolower($entry);
+        if (in_array($entry, ['default', 'cloudflare'], true)) {
+            $out[] = $entry;
+        } else {
+            $out = array_merge($out, parseCidrLines($entry));
+        }
+    }
+    return implode(',', array_slice(array_values(array_unique($out)), 0, 200));
+}
+
+/** Whether sanitizeProxies() would drop part of $raw. */
+function hasInvalidProxies(string $raw): bool
+{
+    $entries = array_unique(preg_split('/[\s,]+/', strtolower(trim($raw)), -1, PREG_SPLIT_NO_EMPTY) ?: []);
+    return count($entries) !== count(array_filter(explode(',', sanitizeProxies($raw)), 'strlen'));
+}
+
+/**
  * Parse ISO 3166-1 alpha-2 country codes.
  *
  * @return array<int, string>
@@ -97,7 +122,7 @@ function parseCountryCodes(string $raw): array
  * Parse custom rules: "ACTION METHOD PATH_PATTERN" (one per line).
  * ACTION: block | allow | monitor
  * METHOD: * | GET | POST | PUT | PATCH | DELETE
- * PATH_PATTERN: exact path or trailing '*' prefix wildcard
+ * PATH_PATTERN: exact path or trailing '*' prefix wildcard, as decoded text (no %, quotes or tags)
  *
  * @return array<int, array{action:string, method:string, pattern:string}>
  */
@@ -122,10 +147,11 @@ function parseCustomRules(string $raw): array
         if (!in_array($method, ['*', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'], true)) {
             continue;
         }
-        if ($pattern === '' || $pattern[0] !== '/' || str_contains($pattern, '..')) {
+        // Rules match the decoded path, so a percent-encoded pattern could never match.
+        if (preg_match('~^/[^\x00-\x1f\x7f<>"\\\\%]*$~Du', $pattern) !== 1 || str_contains($pattern, '..')) {
             continue;
         }
-        $out[] = ['action' => $action, 'method' => $method, 'pattern' => $pattern];
+        $out[] = ['action' => $action, 'method' => $method, 'pattern' => sanitize_text_field($pattern)];
     }
     return $out;
 }

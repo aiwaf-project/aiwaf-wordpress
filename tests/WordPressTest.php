@@ -69,10 +69,12 @@ final class WordPressTest extends TestCase
         self::assertSame('balanced', $bad['profile']);
         self::assertSame('strict', $good['profile']);
         self::assertTrue($good['training']);
+        self::assertFalse($bad['bot_lists']);
+        self::assertTrue($good['bot_lists']);
         self::assertFalse($good['logs']);
     }
 
-    public function testPublicStorageIsRejected(): void
+    public function testUnwritableUploadsAreReported(): void
     {
         self::assertStringContainsString('AIWAF is inactive', $this->request('unsafe'));
     }
@@ -97,6 +99,22 @@ final class WordPressTest extends TestCase
         self::assertSame([['daily','aiwaf_wp_training']], $scheduled);
         self::assertSame([], $after);
         self::assertStringContainsString('UTC', $status);
+    }
+
+    public function testDailyBotListsDownload(): void
+    {
+        [$scheduled, $after, $asked, $saved, $failed] = json_decode($this->request('bot-lists'), true);
+        self::assertSame([['daily', 'aiwaf_wp_bot_lists']], $scheduled);
+        self::assertSame([], $after);
+        // Only the AI search bots and assistants allowed by default, without the site's address in the User-Agent.
+        self::assertEqualsCanonicalizing(['https://openai.com/searchbot.json', 'https://openai.com/chatgpt-user.json',
+            'https://claude.com/crawling/bots.json', 'https://www.perplexity.ai/perplexitybot.json',
+            'https://www.perplexity.ai/perplexity-user.json'], array_keys($asked));
+        self::assertSame(['aiwaf-bot-lists'], array_values(array_unique($asked)));
+        self::assertEqualsCanonicalizing(['https://openai.com/searchbot.json', 'https://openai.com/chatgpt-user.json',
+            'https://claude.com/crawling/bots.json'], $saved);
+        self::assertEquals(['https://www.perplexity.ai/perplexitybot.json' => 'HTTP 503',
+            'https://www.perplexity.ai/perplexity-user.json' => 'HTTP 503'], $failed);
     }
 
     public function testRepeatedShutdownRecordsOnce(): void

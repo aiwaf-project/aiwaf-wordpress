@@ -55,37 +55,148 @@ function recovery(): bool
     return false;
 }
 
-function migrate(string $dir): void
+/** Copy a folder of data files into $to, replacing older copies. Links and lock files are skipped. */
+function copyDataFiles(string $from, string $to): void
 {
-    if (get_option('aiwaf_wp_migrated', false)) return;
-    $id = substr(hash_hmac('sha256', ABSPATH . get_current_blog_id(), wp_salt('auth')), 0, 32);
-    $old = sys_get_temp_dir() . '/aiwaf-' . $id;
-    if (!is_dir($old) || realpath($old) === $dir) {
-        update_option('aiwaf_wp_migrated', true, false);
-        return;
-    }
-    if (is_link($old) || (fileperms($old) & 0022) || fileowner($old) !== fileowner($dir)) {
-        throw new \RuntimeException('Unsafe legacy storage. Verify ownership and migrate manually.');
-    }
-    $lock = fopen($dir . '/migration.lock', 'c');
-    if (!$lock || !flock($lock, LOCK_EX)) throw new \RuntimeException('Migration lock failed');
-    try {
-        $tree = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($old, \FilesystemIterator::SKIP_DOTS));
-        foreach ($tree as $file) {
-            if ($file->isLink() || !$file->isFile()) continue;
-            $target = $dir . substr($file->getPathname(), strlen($old));
-            if (file_exists($target)) continue;
-            if (!is_dir(dirname($target)) && !mkdir(dirname($target), 0700, true)) throw new \RuntimeException('Cannot migrate directory');
-            $tmp = $target . '.' . bin2hex(random_bytes(8));
-            if (!copy($file->getPathname(), $tmp) || !@chmod($tmp, 0600) || !rename($tmp, $target)) {
-                @unlink($tmp);
-                throw new \RuntimeException('Storage migration failed');
+    $tree = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($from, \FilesystemIterator::SKIP_DOTS));
+    foreach ($tree as $file) {
+        $name = $file->getFilename();
+        // SQLite rebuilds -shm; the folder has its own deny rules and index.php.
+        if ($file->isLink() || !$file->isFile() || str_ends_with($name, '.lock') || str_ends_with($name, '-shm')
+            || in_array($name, ['.htaccess', 'web.config', 'index.php'], true)) {
+            continue;
+        }
+        $target = $to . substr($file->getPathname(), strlen($from));
+        if (!is_dir(dirname($target)) && !mkdir(dirname($target), 0700, true) && !is_dir(dirname($target))) {
+            throw new \RuntimeException('Cannot create a folder in the data folder');
+        }
+        if (str_ends_with($name, '.sqlite')) {
+            // A journal left from another copy of the database must not be applied to this one.
+            foreach (['-wal', '-shm'] as $journal) {
+                if (is_file($target . $journal) && !is_file($file->getPathname() . $journal)) {
+                    wp_delete_file($target . $journal);
+                }
             }
         }
-        update_option('aiwaf_wp_migrated', true, false);
+        $tmp = $target . '.' . bin2hex(random_bytes(8));
+        if (!@copy($file->getPathname(), $tmp) || !@chmod($tmp, 0600) || !@touch($tmp, $file->getMTime()) || !@rename($tmp, $target)) {
+            if (is_file($tmp)) {
+                wp_delete_file($tmp);
+            }
+            throw new \RuntimeException('Cannot copy ' . esc_html($name));
+        }
+    }
+}
+
+/**
+ * Versions up to 1.0.1 could keep the data in a folder named with AIWAF_WP_DATA_DIR. The plugin now
+ * writes only inside uploads, so that folder's data is copied in, once. The folder itself is only
+ * read: it belongs to the administrator. A failed copy is reported and tried again only when the
+ * constant changes, so the firewall keeps running.
+ */
+function importNamedFolder(string $dir): void
+{
+    if (!defined('AIWAF_WP_DATA_DIR') || !is_string(AIWAF_WP_DATA_DIR) || AIWAF_WP_DATA_DIR === '') {
+        return;
+    }
+    $isImported = static fn(): bool => (((array) get_option('aiwaf_wp_import', []))['from'] ?? null) === AIWAF_WP_DATA_DIR;
+    if ($isImported()) {
+        return;
+    }
+    $lock = fopen($dir . '/import.lock', 'c');
+    if (!$lock || !flock($lock, LOCK_EX)) {
+        throw new \RuntimeException('Import lock failed');
+    }
+    try {
+        wp_cache_delete('aiwaf_wp_import', 'options');
+        wp_cache_delete('alloptions', 'options');
+        if ($isImported()) {
+            return;
+        }
+        $result = 'nothing';
+        try {
+            $network = function_exists('is_multisite') && is_multisite();
+            $base = realpath(AIWAF_WP_DATA_DIR);
+            $from = $base === false ? false : ($network ? realpath($base . '/site-' . get_current_blog_id()) : $base);
+            $apart = $from !== false && is_dir($from) && !str_starts_with($dir . '/', $from . '/') && !str_starts_with($from . '/', $dir . '/');
+            if ($apart) {
+                copyDataFiles($from, $dir);
+                $result = 'copied';
+            }
+            // The country database is shared by every site of a network.
+            if ($network && $base !== false && is_dir($base . '/geo') && !is_dir(dirname($dir) . '/geo')) {
+                copyDataFiles($base . '/geo', dirname($dir) . '/geo');
+            }
+        } catch (\Throwable $e) {
+            $result = 'failed';
+            logError('[AIWAF] Data from AIWAF_WP_DATA_DIR was not copied: ' . $e->getMessage());
+        }
+        update_option('aiwaf_wp_import', ['from' => AIWAF_WP_DATA_DIR, 'result' => $result], true);
     } finally {
         fclose($lock);
     }
+}
+
+/** Tell administrators that AIWAF_WP_DATA_DIR is no longer used, on this plugin's page and Plugins. */
+function importNotice(): void
+{
+    $screen = function_exists('get_current_screen') ? get_current_screen() : null;
+    if (!defined('AIWAF_WP_DATA_DIR') || !$screen || !in_array($screen->id, ['settings_page_aiwaf', 'plugins'], true)
+        || !current_user_can('manage_options')) {
+        return;
+    }
+    $result = ((array) get_option('aiwaf_wp_import', []))['result'] ?? 'nothing';
+    $text = match ($result) {
+        'copied' => __('AIWAF now keeps its data in a private folder under uploads. The data from AIWAF_WP_DATA_DIR was copied there. You can delete the old folder and remove that line from wp-config.php.', 'aiwaf'),
+        'failed' => __('AIWAF now keeps its data in a private folder under uploads, but the data from AIWAF_WP_DATA_DIR could not be copied. The PHP error log says why. Keep the old folder until you no longer need it.', 'aiwaf'),
+        default => __('AIWAF now keeps its data in a private folder under uploads. AIWAF_WP_DATA_DIR is no longer used, so you can remove that line from wp-config.php.', 'aiwaf'),
+    };
+    echo '<div class="notice notice-' . ($result === 'failed' ? 'error' : 'info') . '"><p>' . esc_html($text) . '</p></div>';
+}
+
+/**
+ * Versions up to 1.0.1 also left a second, empty folder in uploads, made by the bundled library.
+ * Remove it once, when it carries this plugin's mark and holds nothing but its deny rules.
+ */
+function removeUnusedFolder(): void
+{
+    if (get_option('aiwaf_wp_tidied', false)) {
+        return;
+    }
+    $own = uploadsDataDirectory();
+    $known = ['.', '..', '.aiwaf-owner', '.htaccess', 'index.php', 'web.config'];
+    foreach ($own === null ? [] : (glob(dirname($own) . '/aiwaf-*', GLOB_ONLYDIR) ?: []) as $folder) {
+        $mark = $folder . '/.aiwaf-owner';
+        if ($folder === $own || is_link($folder) || !is_file($mark)
+            || file_get_contents($mark) !== hash('sha256', 'plugins/' . basename(__DIR__))
+            || array_diff(scandir($folder) ?: ['?'], $known) !== []) {
+            continue;
+        }
+        foreach (array_slice($known, 2) as $name) {
+            if (is_file($folder . '/' . $name)) {
+                wp_delete_file($folder . '/' . $name);
+            }
+        }
+        @rmdir($folder);
+    }
+    update_option('aiwaf_wp_tidied', 1, true);
+}
+
+/** Percent-encode every character that isn't plain URL text. Nothing is removed or decoded. */
+function encodeUrlText(string $url): string
+{
+    return (string) preg_replace_callback('~[^A-Za-z0-9/._\~!$&\'()*+,;=:@%?\[\]|-]~',
+        static fn(array $m): string => rawurlencode($m[0]), $url);
+}
+
+/**
+ * The address this request asked for, as printable URL text. WordPress's own sanitizers delete
+ * characters, which would let a request for one path pass as another in the exception and custom
+ * rules, so unusual characters are percent-encoded instead: the rules decode them again.
+ */
+function requestUri(): string
+{
+    return encodeUrlText((string) wp_unslash($_SERVER['REQUEST_URI'] ?? '/')); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- encodeUrlText() leaves only URL characters.
 }
 
 function problem(string $reason): void
@@ -105,7 +216,7 @@ function problem(string $reason): void
 function exclusions(array $settings): array
 {
     $disabled = $settings['disabled'] ?? [];
-    $path = explode('?', (string) wp_unslash($_SERVER['REQUEST_URI'] ?? '/'), 2)[0]; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- The firewall inspects the raw request; it is never output.
+    $path = explode('?', requestUri(), 2)[0];
     foreach ($settings['exceptions'] ?? [] as $route => $names) {
         if ($path === $route) $disabled = array_merge($disabled, $names);
     }
@@ -151,7 +262,7 @@ function securityHooks(string $dir, array $disabled, bool $monitor): void
     $event = static function ($rule, $status) use ($dir, $monitor) {
         recordEvent($dir, ['rule'=>$rule, 'status'=>$status, 'monitor'=>$monitor,
             'ip'=>\AIWAF\Utils::getClientIp(), 'method'=>sanitize_text_field(wp_unslash($_SERVER['REQUEST_METHOD'] ?? 'CLI')),
-            'path'=>(string) wp_unslash($_SERVER['REQUEST_URI'] ?? '/')]); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- The firewall inspects the raw request; it is never output.
+            'path'=>requestUri()]);
     };
     if (!in_array('login', $disabled, true)) {
         add_filter('authenticate', static function ($user, $name) use ($event, $monitor) {

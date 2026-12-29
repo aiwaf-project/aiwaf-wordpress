@@ -9,6 +9,20 @@ if (!function_exists('wp_parse_url')) {
     function wp_parse_url($url, $component = -1) { return parse_url((string) $url, $component); }
 }
 
+if (!function_exists('sanitize_text_field')) {
+    // As WordPress: tags, percent-encoded characters, line breaks and extra spaces are removed.
+    function sanitize_text_field($text) { return trim(preg_replace(['/%[a-f0-9]{2}/i', '/[\r\n\t ]+/'], ['', ' '], strip_tags((string) $text))); }
+}
+if (!function_exists('esc_url_raw')) {
+    function esc_url_raw($url) { return preg_replace('~[^a-z0-9-\~+_.?#=!&;,/:%@$|*\'()\[\]]~i', '', (string) $url); }
+}
+if (!function_exists('wp_unslash')) {
+    function wp_unslash($value) { return is_string($value) ? stripslashes($value) : $value; }
+}
+if (!function_exists('wp_delete_file')) {
+    function wp_delete_file($file) { return @unlink($file); }
+}
+
 final class FeatureParityTest extends TestCase
 {
     private string $dir;
@@ -123,6 +137,63 @@ final class FeatureParityTest extends TestCase
         self::assertSame('/a/c/', \AayushGauba\WordPress\normalizeRequestPath('/a/./b/../c//'));
     }
 
+    public function testProxyAndRuleTextIsSanitized(): void
+    {
+        $proxies = '\\AayushGauba\\WordPress\\sanitizeProxies';
+        self::assertSame('default,cloudflare,10.0.0.0/8,2001:db8::/32', $proxies("Default, cloudflare 10.0.0.0/8,\n2001:db8::/32,10.0.0.0/8"));
+        self::assertSame('203.0.113.7', $proxies('<script>alert(1)</script>,203.0.113.7,10.0.0.0/99,nonsense'));
+        self::assertTrue(\AayushGauba\WordPress\hasInvalidProxies('10.0.0.0/8,nonsense'));
+        self::assertFalse(\AayushGauba\WordPress\hasInvalidProxies(' default, 10.0.0.0/8,default '));
+        self::assertFalse(\AayushGauba\WordPress\hasInvalidProxies(''));
+
+        $rules = \AayushGauba\WordPress\parseCustomRules("block * /a<script>\nblock * /b%20c\nblock * /d\"e\nblock * /f\\g\nblock * /caf\u{e9}/*\nblock * /ok*\nblock * /bad\xff");
+        self::assertSame(["/caf\u{e9}/*", '/ok*'], array_column($rules, 'pattern'));
+    }
+
+    public function testTheRequestAddressIsMadePrintableWithoutChangingWhichPathItNames(): void
+    {
+        require_once __DIR__ . '/../security.php';
+        $encode = '\\AayushGauba\\WordPress\\encodeUrlText';
+        self::assertSame('/shop/?a=1&b[]=%20x', $encode('/shop/?a=1&b[]=%20x'));
+        self::assertSame('/a%3Cb%3E%22%0A%5C%00%FF', $encode("/a<b>\"\n\\\0\xff"));
+        $rules = \AayushGauba\WordPress\parseCustomRules("allow * /public\nblock * /wp-login.php");
+        $check = fn(string $raw) => \AayushGauba\WordPress\evaluateCustomPolicy($this->dir, ['custom_rules' => $rules], '198.51.100.9', 'GET', $encode($raw))['action'] ?? null;
+        self::assertSame('allow', $check('/public'));
+        // Characters a sanitizer would delete can't turn another path into an allowed one...
+        foreach (["/public\n", '/public<', '/pub"lic', "/public\0", '/public%0a', '/public\\'] as $path) {
+            self::assertNotSame('allow', $check($path), json_encode($path, JSON_INVALID_UTF8_SUBSTITUTE));
+        }
+        // ...nor hide a blocked one.
+        self::assertSame('block', $check('/x\\..\\wp-login.php'));
+    }
+
+    public function testDataFromANamedFolderIsCopiedIntoTheDataFolder(): void
+    {
+        require_once __DIR__ . '/../security.php';
+        $from = $this->dir . '/old';
+        $to = $this->dir . '/new';
+        mkdir($from . '/models', 0700, true);
+        mkdir($to, 0700);
+        file_put_contents($from . '/state.sqlite', 'database');
+        file_put_contents($from . '/models/a.json', '{}');
+        file_put_contents($from . '/rotation.lock', '');
+        file_put_contents($from . '/.htaccess', 'old');
+        symlink('/etc/hostname', $from . '/link');
+        touch($from . '/models/a.json', 1700000000);
+        file_put_contents($to . '/state.sqlite', 'stale');
+        file_put_contents($to . '/state.sqlite-wal', 'stale');
+        file_put_contents($to . '/.htaccess', 'deny');
+        \AayushGauba\WordPress\copyDataFiles($from, $to);
+        self::assertSame('database', file_get_contents($to . '/state.sqlite'));
+        self::assertFileDoesNotExist($to . '/state.sqlite-wal');
+        self::assertSame(1700000000, filemtime($to . '/models/a.json'));
+        self::assertSame(0600, fileperms($to . '/models/a.json') & 0777);
+        self::assertSame('deny', file_get_contents($to . '/.htaccess'));
+        self::assertFileDoesNotExist($to . '/link');
+        self::assertFileDoesNotExist($to . '/rotation.lock');
+        self::assertFileExists($from . '/state.sqlite');
+    }
+
     public function testSavedListSettingsSurviveTheSanitizer(): void
     {
         require_once __DIR__ . '/../security.php';
@@ -146,7 +217,6 @@ final class FeatureParityTest extends TestCase
 
     public function testModelVersioningConfidenceAndRollback(): void
     {
-        // The engine's model lives outside the plugin's folder here, as AIWAF_MODEL_PATH allows.
         $model = $this->dir . '/engine/forest_model.json';
         mkdir(dirname($model), 0700);
         $previous = getenv('AIWAF_MODEL_PATH');
@@ -173,6 +243,11 @@ final class FeatureParityTest extends TestCase
         self::assertEqualsWithDelta(0.6123, $active['threshold'], 1e-6);
         self::assertFalse(\AayushGauba\WordPress\rollbackModel($this->dir, '../../etc/passwd'));
         self::assertFileDoesNotExist($this->dir . '/forest_model.json');
+        // A model path outside the data folder is never written.
+        $outside = sys_get_temp_dir() . '/aiwaf_wp_outside_' . bin2hex(random_bytes(4)) . '.json';
+        putenv('AIWAF_MODEL_PATH=' . $outside);
+        self::assertFalse(\AayushGauba\WordPress\rollbackModel($this->dir, $v1['id']));
+        self::assertFileDoesNotExist($outside);
         } finally {
             putenv($previous === false ? 'AIWAF_MODEL_PATH' : 'AIWAF_MODEL_PATH=' . $previous);
         }
@@ -286,11 +361,15 @@ final class FeatureParityTest extends TestCase
 
         $draft = \AayushGauba\WordPress\wizardMergeStep($draft, 4, [
             'training' => '1',
+            'bot_lists' => '1',
             'alerts' => '1',
             'slack_webhook' => 'http://127.0.0.1/bad',
         ]);
         self::assertTrue($draft['training']);
         self::assertTrue($draft['alerts']);
+        self::assertTrue($draft['bot_lists']);
+        // The plugin contacts the providers only when the owner ticks the box, in every mode.
+        self::assertFalse(\AayushGauba\WordPress\wizardMergeStep(['profile' => 'strict'], 4, [])['bot_lists']);
         self::assertSame('', $draft['slack_webhook']);
         self::assertTrue($draft['slack_invalid']);
     }

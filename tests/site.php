@@ -40,6 +40,13 @@ switch ($aiwafTask) {
         wp_mkdir_p(WPMU_PLUGIN_DIR);
         file_put_contents(WPMU_PLUGIN_DIR . '/test-network.php', <<<'FIXTURE'
 <?php
+// Every PHP notice or warning raised by the plugin's files, including those hidden with @.
+set_error_handler(static function ($level, $text, $file, $line) {
+    if (str_contains($file, 'plugins/aiwaf/')) {
+        file_put_contents('/tmp/aiwaf-warnings.log', "$text in $file:$line\n", FILE_APPEND);
+    }
+    return false;
+});
 // Docker bridge clients are private, so exercise the firewall on private addresses too.
 add_filter('aiwaf_wp_config', static function ($settings) {
     $settings['exemptions'] = ['private_ips_exempted'=>false, 'localhost_exempted'=>false];
@@ -57,10 +64,20 @@ add_filter('pre_wp_mail', static function ($result, $message) {
     return true;
 }, 10, 2);
 FIXTURE);
-        $legacy = sys_get_temp_dir().'/aiwaf-'.substr(hash_hmac('sha256', ABSPATH.get_current_blog_id(), wp_salt('auth')), 0, 32);
-        mkdir($legacy, 0700);
-        file_put_contents($legacy.'/legacy.txt', 'retained');
+        // Nothing may be printed on activation.
+        ob_start();
         check_result(activate_plugin($plugin));
+        if (($printed = ob_get_clean()) !== '') throw new Exception('Activation printed: ' . $printed);
+        break;
+    case 'data-folder':
+        $folders = glob(wp_upload_dir(null, false)['basedir'] . '/aiwaf-*');
+        if (count($folders) !== 1 || basename($folders[0]) !== get_site_option('aiwaf_wp_data_folder')) throw new Exception('Expected one data folder: ' . implode(' ', $folders));
+        echo basename($folders[0]);
+        break;
+    case 'imported':
+        if ((get_option('aiwaf_wp_import')['result'] ?? '') !== 'copied') throw new Exception('Import not recorded');
+        if (is_file(\AayushGauba\WordPress\privateDirectory() . '/legacy.txt')) throw new Exception('Imported twice');
+        if (!is_file('/tmp/aiwaf-data/legacy.txt')) throw new Exception('Old folder changed');
         break;
     case 'setup':
         if (!is_plugin_active($plugin) || false === has_action('init', [\AiwafWpVendor\AIWAF\Frameworks\WordPress\AiwafWordPressAdapter::class,'onInit'])) {
@@ -94,7 +111,7 @@ FIXTURE);
     case 'network-test':
         $id = get_current_blog_id();
         $dir = \AayushGauba\WordPress\privateDirectory();
-        if ($id !== (int)$argv[3] || $dir !== AIWAF_WP_DATA_DIR . '/site-' . $id) throw new Exception('Wrong storage root');
+        if ($id !== (int)$argv[3] || $dir !== \AayushGauba\WordPress\uploadsDataDirectory() . '/site-' . $id) throw new Exception('Wrong storage root');
         $store = \AiwafWpVendor\AIWAF\Core\StorageBackend::resolve(\AiwafWpVendor\AIWAF\Config::toRuntimeConfig());
         if ($id === 1) {
             $store->blockIp('203.0.113.102');
@@ -113,7 +130,7 @@ FIXTURE);
         }
         break;
     case 'retention':
-        $dir = AIWAF_WP_DATA_DIR;
+        $dir = \AayushGauba\WordPress\privateDirectory();
         file_put_contents($dir . '/events.jsonl.2', 'expired');
         touch($dir . '/events.jsonl.2', time() - 20 * DAY_IN_SECONDS);
         file_put_contents($dir . '/events.jsonl', str_repeat(' ', 1048576));
@@ -256,8 +273,6 @@ FIXTURE);
         echo 'ok';
         break;
     case 'default-folder':
-        // Run with the marker file, so AIWAF_WP_DATA_DIR is unset.
-        if (defined('AIWAF_WP_DATA_DIR')) throw new Exception('Marker file not honoured');
         $name = get_option('aiwaf_wp_data_folder');
         if (!is_string($name) || !preg_match('/^aiwaf-[a-f0-9]{24}$/D', $name)) throw new Exception('No folder name saved');
         $folder = wp_upload_dir(null, false)['basedir'] . '/' . $name;
@@ -281,8 +296,7 @@ FIXTURE);
     case 'network-uninstall':
         require_once ABSPATH . 'wp-admin/includes/file.php';
         set_transient('aiwaf_attack_hits', 1, 600);
-        $uploadsFolder = null;
-        if (!defined('AIWAF_WP_DATA_DIR')) {
+        {
             // Named while this was a single site, so the name is in the main site's options.
             $name = get_blog_option(get_main_site_id(), 'aiwaf_wp_data_folder');
             $uploadsFolder = wp_upload_dir(null, false)['basedir'] . '/' . $name;
@@ -299,7 +313,7 @@ FIXTURE);
             restore_current_blog();
             if ($left) throw new Exception("Site $site kept " . implode(', ', $left));
         }
-        // A folder named with AIWAF_WP_DATA_DIR belongs to the administrator and stays.
+        // A folder once named with AIWAF_WP_DATA_DIR belongs to the administrator and stays.
         if (is_dir(WP_PLUGIN_DIR . '/aiwaf') || !is_dir('/tmp/aiwaf-data')) throw new Exception('Wrong files removed');
         break;
     case 'geo-enforce':

@@ -78,7 +78,7 @@ function wizardEnvironmentChecks(string $dir): array
             'label' => __('Data folder web access', 'aiwaf'),
             'ok' => !$reachable,
             'detail' => $reachable
-                ? __('The web server serves the data folder, which holds logs with IP addresses. Deny it in the server configuration (on nginx: a location block that returns 403), or set AIWAF_WP_DATA_DIR to a folder outside the web root.', 'aiwaf')
+                ? __('The web server serves the data folder, which holds logs with IP addresses. Deny it in the server configuration. On nginx, add: location ~ /uploads/aiwaf-[0-9a-f]+/ { return 403; }', 'aiwaf')
                 : __('Blocked — the web server refuses requests for it.', 'aiwaf'),
             'severity' => $reachable ? 'warn' : 'ok',
         ];
@@ -106,10 +106,11 @@ function wizardMergeStep(array $draft, int $step, array $input): array
         } elseif ($preset === 'default') {
             $draft['proxies'] = 'default';
         } elseif ($preset === 'custom') {
-            $draft['proxies'] = substr(trim((string) ($input['proxies_custom'] ?? '')), 0, 500);
+            $draft['proxies'] = sanitizeProxies((string) ($input['proxies_custom'] ?? ''));
         } else {
             $draft['proxies'] = '';
         }
+        $draft['proxies_invalid'] = $preset === 'custom' && hasInvalidProxies((string) ($input['proxies_custom'] ?? ''));
         $draft['proxy_preset'] = in_array($preset, ['none', 'default', 'cloudflare', 'custom'], true) ? $preset : 'none';
         $header = (string) ($input['proxy_header'] ?? 'auto');
         $draft['proxy_header'] = in_array($header, ['auto', 'x-forwarded-for', 'x-real-ip'], true) ? $header : 'auto';
@@ -119,6 +120,7 @@ function wizardMergeStep(array $draft, int $step, array $input): array
         $draft['privacy_query'] = in_array($privacyQuery, ['strip', 'redacted'], true) ? $privacyQuery : 'strip';
     } elseif ($step === 4) {
         $draft['training'] = !empty($input['training']);
+        $draft['bot_lists'] = !empty($input['bot_lists']);
         $draft['alerts'] = !empty($input['alerts']);
         $slack = trim((string) ($input['slack_webhook'] ?? ''));
         $draft['slack_webhook'] = $slack !== '' ? (validateWebhookUrl($slack) ?? '') : '';
@@ -138,7 +140,7 @@ function handleWizardPost(string $dir): void
     }
     check_admin_referer('aiwaf_wizard');
 
-    $action = sanitize_key($_POST['wizard_action'] ?? 'next');
+    $action = sanitize_key(wp_unslash($_POST['wizard_action'] ?? 'next'));
     $step = max(1, min(WIZARD_STEPS, absint(wp_unslash($_POST['step'] ?? 1))));
 
     if ($action === 'skip') {
@@ -150,7 +152,22 @@ function handleWizardPost(string $dir): void
 
     $current = options();
     $draft = array_merge($current, (array) get_option(WIZARD_DRAFT_OPTION, []));
-    $draft = wizardMergeStep($draft, $step, wp_unslash($_POST));
+    $input = [
+        'profile' => sanitize_key(wp_unslash($_POST['profile'] ?? 'monitor')),
+        'proxy_preset' => sanitize_key(wp_unslash($_POST['proxy_preset'] ?? 'none')),
+        'proxies_custom' => sanitize_text_field(wp_unslash($_POST['proxies_custom'] ?? '')),
+        'proxy_header' => sanitize_key(wp_unslash($_POST['proxy_header'] ?? 'auto')),
+        'privacy_ip' => sanitize_key(wp_unslash($_POST['privacy_ip'] ?? 'full')),
+        'privacy_query' => sanitize_key(wp_unslash($_POST['privacy_query'] ?? 'strip')),
+        'training' => !empty($_POST['training']),
+        'bot_lists' => !empty($_POST['bot_lists']),
+        'alerts' => !empty($_POST['alerts']),
+        'slack_webhook' => esc_url_raw(wp_unslash($_POST['slack_webhook'] ?? '')),
+        'geo_enabled' => !empty($_POST['geo_enabled']),
+        'geo_block' => sanitize_text_field(wp_unslash($_POST['geo_block'] ?? '')),
+        'geo_allow' => sanitize_text_field(wp_unslash($_POST['geo_allow'] ?? '')),
+    ];
+    $draft = wizardMergeStep($draft, $step, $input);
     // The download is a separate, explicit choice: one request to the fixed source, checked by SHA-256.
     if ($step === 5 && $action !== 'back' && !empty($_POST['geo_download'])) {
         $draft['geo_download'] = downloadGeoDatabase();
@@ -159,7 +176,7 @@ function handleWizardPost(string $dir): void
 
     if ($action === 'finish') {
         $newSettings = $current;
-        foreach (['profile', 'proxies', 'proxy_header', 'privacy_ip', 'privacy_query', 'training', 'alerts', 'slack_webhook',
+        foreach (['profile', 'proxies', 'proxy_header', 'privacy_ip', 'privacy_query', 'training', 'bot_lists', 'alerts', 'slack_webhook',
                   'geo_enabled', 'geo_block', 'geo_allow'] as $key) {
             if (array_key_exists($key, $draft)) {
                 $newSettings[$key] = $draft[$key];
@@ -192,6 +209,8 @@ function handleWizardPost(string $dir): void
     $nextStep = $action === 'back' ? max(1, $step - 1) : min(WIZARD_STEPS, $step + 1);
     if ($step === 5 && isset($draft['geo_download']) && empty($draft['geo_download']['ok']) && $action !== 'back') {
         $nextStep = 5; // Show why the download failed.
+    } elseif ($step === 3 && !empty($draft['proxies_invalid']) && $action !== 'back') {
+        $nextStep = 3; // Show that some proxies were left out.
     }
     wp_safe_redirect(admin_url('options-general.php?page=aiwaf&wizard=' . $nextStep));
     exit;
@@ -294,6 +313,9 @@ function renderWizard(string $dir, int $step): void
                     <p><label><input type="radio" name="proxy_preset" value="<?php echo esc_attr($val); ?>" <?php checked($currentPreset, $val); ?>> <?php echo esc_html($lbl); ?></label></p>
                 <?php endforeach; ?>
                 <p><label><?php esc_html_e('Custom CIDRs (if selected)', 'aiwaf'); ?> <input class="regular-text" name="proxies_custom" value="<?php echo esc_attr((string) ($draft['proxies'] ?? '')); ?>" placeholder="10.0.0.0/8,203.0.113.10"></label></p>
+                <?php if (!empty($draft['proxies_invalid'])): ?>
+                    <p style="color:#d63638"><?php esc_html_e('Some trusted proxies were left out. Use default, cloudflare, IP addresses or CIDR ranges.', 'aiwaf'); ?></p>
+                <?php endif; ?>
                 <p><label><?php esc_html_e('Forwarded header', 'aiwaf'); ?> <select name="proxy_header">
                     <?php foreach (['auto' => __('Auto', 'aiwaf'), 'x-forwarded-for' => 'X-Forwarded-For', 'x-real-ip' => 'X-Real-IP'] as $k => $lbl): ?>
                         <option value="<?php echo esc_attr($k); ?>" <?php selected($draft['proxy_header'] ?? 'auto', $k); ?>><?php echo esc_html($lbl); ?></option>
@@ -319,6 +341,11 @@ function renderWizard(string $dir, int $step): void
                         /* translators: %s: log file name */
                         esc_html__('Records request metadata to %s and trains via WP-Cron.', 'aiwaf'), '<code>aiwaf_access.log</code>'
                     ); ?></span></label></p>
+                <p><label><input type="checkbox" name="bot_lists" value="1" <?php checked(!empty($draft['bot_lists'])); ?>>
+                    <strong><?php echo esc_html(($draft['profile'] ?? 'monitor') === 'monitor'
+                        ? __('Update the IP lists of AI search bots and assistants daily (opt-in)', 'aiwaf')
+                        : __('Update the IP lists of AI search bots and assistants daily (opt-in, recommended for Balanced and Strict)', 'aiwaf')); ?></strong><br>
+                    <span class="description"><?php esc_html_e('Downloads the addresses their companies publish from openai.com, perplexity.ai and claude.com, so new ones aren\'t blocked. No site or visitor data is sent.', 'aiwaf'); ?></span></label></p>
                 <p><label><input type="checkbox" name="alerts" value="1" <?php checked(!empty($draft['alerts'])); ?>>
                     <strong><?php esc_html_e('Email alerts to site administrator', 'aiwaf'); ?></strong> (<?php echo esc_html((string) get_option('admin_email', '')); ?>)</label></p>
                 <p><label><?php esc_html_e('Optional Slack Incoming Webhook URL (HTTPS only)', 'aiwaf'); ?><br>
@@ -384,6 +411,7 @@ function renderWizard(string $dir, int $step): void
                         '<strong>' . esc_html((string) ($draft['privacy_query'] ?? 'strip')) . '</strong>'
                     ); ?></li>
                     <li><?php esc_html_e('Daily AI training:', 'aiwaf'); ?> <strong><?php echo esc_html(!empty($draft['training']) ? __('Enabled', 'aiwaf') : __('Disabled', 'aiwaf')); ?></strong></li>
+                    <li><?php esc_html_e('Daily AI bot lists:', 'aiwaf'); ?> <strong><?php echo esc_html(!empty($draft['bot_lists']) ? __('Enabled', 'aiwaf') : __('Disabled', 'aiwaf')); ?></strong></li>
                     <li><?php esc_html_e('Country rules:', 'aiwaf'); ?> <strong><?php echo esc_html(!empty($draft['geo_enabled']) ? (geoDatabasePath() !== null ? __('Enabled', 'aiwaf') : __('Enabled, but the database is not downloaded', 'aiwaf')) : __('Disabled', 'aiwaf')); ?></strong></li>
                     <li><?php esc_html_e('Email alerts:', 'aiwaf'); ?> <strong><?php echo esc_html(!empty($draft['alerts']) ? __('Enabled', 'aiwaf') : __('Disabled', 'aiwaf')); ?></strong>
                         <?php echo !empty($draft['slack_webhook']) ? esc_html(' + ' . __('Slack webhook', 'aiwaf')) : ''; ?></li>

@@ -85,7 +85,17 @@ try:
     compose("cp", "tests/site.php", "web:/tmp/site.php")
     wp("install")
     post = str(int(wp("setup")))
-    assert compose("exec", "-T", "web", "cat", "/tmp/aiwaf-data/legacy.txt") == "retained"
+    folder = wp("data-folder")
+    data = "/var/www/html/wp-content/uploads/" + folder
+    # A site that named another folder: its data is copied in once and the old folder stays.
+    compose("exec", "-T", "-u", "www-data", "web", "sh", "-c",
+            "mkdir -m 700 /tmp/aiwaf-data && echo -n retained > /tmp/aiwaf-data/legacy.txt && touch /tmp/aiwaf-named-folder")
+    request("/")
+    assert compose("exec", "-T", "web", "cat", data + "/legacy.txt") == "retained"
+    compose("exec", "-T", "web", "rm", data + "/legacy.txt")
+    request("/")
+    wp("imported")
+    compose("exec", "-T", "web", "rm", "/tmp/aiwaf-named-folder")
     request("/")
     request("/wp-login.php")
     time.sleep(1.2)  # Respect the default one-second minimum login form time.
@@ -94,7 +104,7 @@ try:
     }).encode())
     wp("administrator")
     request("/?id=1%27%20OR%201=1--")
-    assert "SQL inspection sql_" in compose("logs", "web"), "Monitor SQL detection missing"
+    assert "SQL inspection sql_" in compose("exec", "-T", "web", "cat", "/tmp/wp-debug.log"), "Monitor SQL detection missing"
     page = request("/wp-admin/options-general.php?page=aiwaf")
     assert "Sent by another plugin (pre_wp_mail)" in page, "Email delivery line missing"
     assert "Monitor 403 sql_injection" in page, "SQL detection missing from settings"
@@ -149,7 +159,7 @@ try:
     print("Country database download and country rules passed")
     wp("editor")
     request("/wp-config.php.bak", 404)
-    assert "Monitor 403 ip_keyword_block" in compose("exec", "-T", "web", "cat", "/tmp/aiwaf-data/last-event.txt")
+    assert "Monitor 403 ip_keyword_block" in compose("exec", "-T", "web", "cat", data + "/last-event.txt")
     assert "UTC" in wp("training")
     nonce = request("/wp-admin/admin-ajax.php?action=rest-nonce").strip()
     assert len(nonce) == 10, "Editor login failed"
@@ -161,7 +171,7 @@ try:
     request(endpoint, data=body, headers=headers)
     assert content in wp("post", post)
     request(endpoint, 403, body, dict(headers, **{"X-WP-Nonce":"invalid"}))
-    assert "sql_" in compose("exec", "-T", "web", "cat", "/tmp/aiwaf-data/last-event.txt")
+    assert "sql_" in compose("exec", "-T", "web", "cat", data + "/last-event.txt")
     wp("security")
     messages = compose("exec","-T","web","cat","/tmp/mail-test")
     assert messages.count("Suspicious upload") == 1 and "Login failures" in messages
@@ -232,6 +242,10 @@ try:
     request("/?id=1%27%20OR%201=1--")
     compose("run", "--rm", "--no-deps", "cli", "aiwaf", "recovery", "off")
     request("/?id=1%27%20OR%201=1--", 403)
+    # WordPress redirects /login itself; opening it, or a missing image, must not block the visitor.
+    assert raw("/login", client="198.51.100.60")[0] == 302
+    raw("/wp-content/uploads/2024/05/missing.jpg", client="198.51.100.60")
+    assert raw("/", client="198.51.100.60")[0] == 200, "Visitor blocked after /login or a missing image"
     # Login limits: five failures from one address pause that address only; failures spread over
     # many addresses pause the account for everyone.
     wp("login-user")
@@ -256,13 +270,10 @@ try:
     status, page, _cookie = login(spread[21], "throttle_test", password)
     assert status == 200 and "Too many attempts" in page, "Account-wide limit missing"
     print("Login limits passed")
-    compose("exec", "-T", "web", "touch", "/tmp/aiwaf-use-default")
-    request("/")
-    folder = wp("default-folder")
+    wp("default-folder")
     assert raw(f"/wp-content/uploads/{folder}/index.php")[0] == 403, "Data folder served"
     assert raw(f"/wp-content/uploads/{folder}/.htaccess")[0] == 403, "Deny rules served"
-    compose("exec", "-T", "web", "rm", "/tmp/aiwaf-use-default")
-    print("Default data folder under uploads passed")
+    print("Data folder under uploads passed")
     wp("retention")
     wp("deactivate")
     request("/?id=1%27%20OR%201=1--")
@@ -278,10 +289,12 @@ try:
     assert raw("/second/wp-config.php.bak", "network.test", "198.51.100.91")[0] == 403
     print("Subdirectory network site over HTTP passed")
     wp("network-deactivate")
-    # Uninstall without AIWAF_WP_DATA_DIR removes the default folder; /tmp/aiwaf-data stays.
-    compose("exec", "-T", "web", "touch", "/tmp/aiwaf-use-default")
+    # Uninstall removes the data folder; the folder an administrator named, /tmp/aiwaf-data, stays.
     wp("network-uninstall")
     print("Uninstall passed")
+    # Nothing from the plugin in the debug log, warnings hidden with @ included.
+    warnings = compose("exec", "-T", "web", "sh", "-c", "sort /tmp/aiwaf-warnings.log 2>/dev/null | uniq -c; grep -a 'PHP .*plugins/aiwaf' /tmp/wp-debug.log 2>/dev/null || true")
+    assert not warnings, "PHP warnings:\n" + warnings[:3000]
     print("Real WordPress integration passed including multisite")
 except Exception:
     print(compose("logs", "--tail", "12", "web"))

@@ -1,10 +1,10 @@
 <?php
 /**
  * Runs when the plugin is deleted from Plugins (not on deactivation). Removes the plugin's options,
- * transients, scheduled events and its default private data folder on every site.
+ * transients, scheduled events and its data folder in uploads, for every site.
  *
  * To keep the data, add define('AIWAF_WP_KEEP_DATA', true); to wp-config.php before deleting.
- * A folder set with AIWAF_WP_DATA_DIR is the administrator's: it is left in place.
+ * A folder that earlier versions used through AIWAF_WP_DATA_DIR is the administrator's: it is left in place.
  */
 defined('WP_UNINSTALL_PLUGIN') || exit;
 
@@ -20,7 +20,7 @@ if (defined('AIWAF_WP_KEEP_DATA') && AIWAF_WP_KEEP_DATA) {
 function aiwaf_uninstall_site(): void
 {
     global $wpdb;
-    foreach (['aiwaf_wp_training', 'aiwaf_refresh_routes'] as $hook) {
+    foreach (['aiwaf_wp_training', 'aiwaf_wp_bot_lists', 'aiwaf_refresh_routes'] as $hook) {
         wp_clear_scheduled_hook($hook);
     }
     $like = static fn(string $prefix): string => $wpdb->esc_like($prefix) . '%';
@@ -51,7 +51,7 @@ function aiwaf_uninstall_remove(string $path): void
     @rmdir($path);
 }
 
-/** The default data folder under the main site's uploads, read before the options are deleted. */
+/** The data folder under the main site's uploads, read before the options are deleted. */
 function aiwaf_uninstall_uploads_folder(): ?string
 {
     $name = get_site_option('aiwaf_wp_data_folder');
@@ -85,20 +85,8 @@ function aiwaf_uninstall(): void
         aiwaf_uninstall_site();
     }
     delete_site_option('aiwaf_wp_data_folder');
-    // A folder set with AIWAF_WP_DATA_DIR belongs to the administrator and stays.
-    if (defined('AIWAF_WP_DATA_DIR')) {
-        return;
-    }
     if ($uploads_folder !== null && is_dir($uploads_folder) && !is_link($uploads_folder)) {
         aiwaf_uninstall_remove($uploads_folder);
-    }
-    // The folder earlier builds used: beside the web root.
-    $web = realpath(wp_unslash($_SERVER['DOCUMENT_ROOT'] ?? '') ?: ABSPATH) ?: realpath(ABSPATH); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Server-set path, only resolved with realpath() and compared; never output.
-    if (is_string($web)) {
-        $folder = dirname($web) . '/.aiwaf-' . substr(hash('sha256', ABSPATH), 0, 16);
-        if (preg_match('~/\.aiwaf-[0-9a-f]{16}$~D', $folder) && is_dir($folder) && !is_link($folder)) {
-            aiwaf_uninstall_remove($folder);
-        }
     }
 }
 

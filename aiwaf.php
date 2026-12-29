@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AIWAF
  * Description: Monitor and filter requests with the AIWAF PHP firewall.
- * Version: 1.0.1
+ * Version: 1.0.2
  * Requires at least: 6.6
  * Requires PHP: 8.3
  * Author: Aayush Gauba
@@ -37,6 +37,7 @@ require_once __DIR__ . '/dashboard.php';
 
 const OPTION = 'aiwaf_wp_settings';
 const CRON = 'aiwaf_wp_training';
+const BOT_LISTS_CRON = 'aiwaf_wp_bot_lists';
 
 function deactivate(bool $network = false): void
 {
@@ -44,12 +45,12 @@ function deactivate(bool $network = false): void
         for ($offset = 0; $ids = get_sites(['fields'=>'ids', 'number'=>100, 'offset'=>$offset, 'network_id'=>get_current_network_id()]); $offset += 100) {
             foreach ($ids as $id) {
                 switch_to_blog($id);
-                try { wp_clear_scheduled_hook(CRON); wp_clear_scheduled_hook('aiwaf_refresh_routes'); } finally { restore_current_blog(); }
+                try { wp_clear_scheduled_hook(CRON); wp_clear_scheduled_hook(BOT_LISTS_CRON); wp_clear_scheduled_hook('aiwaf_refresh_routes'); } finally { restore_current_blog(); }
             }
         }
         return;
     }
-    wp_clear_scheduled_hook(CRON); wp_clear_scheduled_hook('aiwaf_refresh_routes');
+    wp_clear_scheduled_hook(CRON); wp_clear_scheduled_hook(BOT_LISTS_CRON); wp_clear_scheduled_hook('aiwaf_refresh_routes');
 }
 register_deactivation_hook(__FILE__, __NAMESPACE__ . '\\deactivate');
 
@@ -65,15 +66,8 @@ function unavailable(string $reason): void
 /** Network-wide option holding the random name of the data folder under uploads. */
 const DATA_FOLDER_OPTION = 'aiwaf_wp_data_folder';
 
-/** The folder earlier builds used by default: beside the web root, named from ABSPATH's hash. */
-function legacyDataDirectory(): ?string
-{
-    $web = realpath(wp_unslash($_SERVER['DOCUMENT_ROOT'] ?? '') ?: ABSPATH) ?: realpath(ABSPATH); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Server-set path, only resolved with realpath() and compared; never output.
-    return is_string($web) ? dirname($web) . '/.aiwaf-' . substr(hash('sha256', ABSPATH), 0, 16) : null;
-}
-
 /**
- * The default folder: in the main site's uploads, under a random name kept in a network option,
+ * The data folder: in the main site's uploads, under a random name kept in a network option,
  * so its address can't be guessed. protectDataFolder() adds deny rules for Apache and IIS.
  */
 function uploadsDataDirectory(): ?string
@@ -124,11 +118,11 @@ function protectDataFolder(string $dir): void
 /**
  * Whether the web server serves the uploads data folder. Requests its index.php over loopback:
  * the deny rules answer 403, while a server that ignores them (nginx) runs the empty file and answers 200.
- * Returns null when the folder isn't in uploads or the probe can't tell; cached for an hour.
+ * Returns null when the probe can't tell; cached for an hour.
  */
 function dataFolderWebReachable(): ?bool
 {
-    if (!dataFolderInUploads() || !function_exists('wp_remote_get')) {
+    if (!function_exists('wp_remote_get')) {
         return null;
     }
     $cached = get_site_transient('aiwaf_data_folder_probe');
@@ -155,44 +149,48 @@ function dataFolderWebReachable(): ?bool
     return $reachable;
 }
 
-/** Whether the data folder is the protected one inside uploads (true) or a private one outside. */
-function dataFolderInUploads(): bool
-{
-    return !defined('AIWAF_WP_DATA_DIR') && !is_dir((string) legacyDataDirectory());
-}
-
+/**
+ * This site's data folder: always inside uploads, with a subfolder for each site of a network.
+ * Null when it can't be created or written.
+ */
 function privateDirectory(): ?string
 {
-    $inUploads = dataFolderInUploads();
-    $path = defined('AIWAF_WP_DATA_DIR') ? AIWAF_WP_DATA_DIR : ($inUploads ? uploadsDataDirectory() : legacyDataDirectory());
-    if (!is_string($path) || $path === '' || is_link($path)) return null;
-    if ($inUploads) {
-        // uploads itself gets WordPress's usual permissions; only the data folder is private.
-        if (!wp_mkdir_p(dirname($path)) || (!is_dir($path) && !@mkdir($path, 0700) && !is_dir($path))) {
-            return null;
-        }
-        protectDataFolder($path);
+    $path = uploadsDataDirectory();
+    if ($path === null || is_link($path)) {
+        return null;
     }
+    // uploads itself gets WordPress's usual permissions; only the data folder is private.
+    if (!wp_mkdir_p(dirname($path)) || (!is_dir($path) && !@mkdir($path, 0700) && !is_dir($path))) {
+        return null;
+    }
+    protectDataFolder($path);
     if (function_exists('is_multisite') && is_multisite()) {
         $path .= '/site-' . get_current_blog_id();
-    }
-    if (!is_string($path) || !str_starts_with($path, '/') || is_link($path)
-        || (!is_dir($path) && !@mkdir($path, 0700, true) && !is_dir($path))) {
-        return null;
-    }
-    $dir = realpath($path);
-    if (!$dir || !is_writable($dir) || $dir === '/') {
-        return null;
-    }
-    // A folder the administrator names, or the old default, must be outside every web root.
-    if (!$inUploads) {
-        foreach ([ABSPATH, WP_CONTENT_DIR, wp_unslash($_SERVER['DOCUMENT_ROOT'] ?? '')] as $public) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Server-set path, only resolved with realpath() and compared; never output.
-            if ($public !== '' && ($root = realpath($public)) && str_starts_with($dir . '/', rtrim($root, '/') . '/')) {
-                return null;
-            }
+        if (is_link($path) || (!is_dir($path) && !@mkdir($path, 0700) && !is_dir($path))) {
+            return null;
         }
     }
-    return $dir;
+    $dir = realpath($path);
+    return $dir !== false && is_writable($dir) ? $dir : null;
+}
+
+/**
+ * Files the library would otherwise place from its own environment variables. The plugin fixes them
+ * to its data folder, so nothing is written anywhere else.
+ *
+ * @return array<string, string>
+ */
+function dataFileSettings(string $dir): array
+{
+    return [
+        'AIWAF_RESOURCE_DIR' => $dir,
+        'AIWAF_DATA_DIR' => $dir,
+        'AIWAF_MODEL_PATH' => $dir . '/forest_model.json',
+        'AIWAF_TRAINING_STATE_DIR' => $dir,
+        'AIWAF_FEATURE_LOG' => $dir . '/request_features.csv',
+        'AIWAF_REQUEST_HISTORY_FILE' => $dir . '/history/requests',
+        'AIWAF_HONEYPOT_STATE_DIR' => $dir . '/honeypot_timing',
+    ];
 }
 
 function options(): array
@@ -200,6 +198,7 @@ function options(): array
     return array_merge([
         'profile' => 'monitor',
         'training' => false,
+        'bot_lists' => false,
         'logs' => false,
         'days' => 14,
         'rate' => true,
@@ -232,6 +231,40 @@ function schedule(): void
     } elseif (!wp_next_scheduled(CRON)) {
         wp_schedule_event(time() + DAY_IN_SECONDS, 'daily', CRON);
     }
+    if (!options()['bot_lists']) {
+        wp_clear_scheduled_hook(BOT_LISTS_CRON);
+    } elseif (!wp_next_scheduled(BOT_LISTS_CRON)) {
+        // The first run follows shortly, so turning it on takes effect the same day.
+        wp_schedule_event(time() + MINUTE_IN_SECONDS, 'daily', BOT_LISTS_CRON);
+    }
+}
+
+/**
+ * Downloads the IP lists of the AI bots the site allows, from the companies that run them. Sites of
+ * a network share the files, so only the first one each day downloads.
+ */
+function refreshBotLists(): void
+{
+    $allowed = (array) Config::toRuntimeConfig()->get('header_validation.allowed_bots', \AIWAF\Core\BotRegistry::DEFAULT_ALLOWED);
+    try {
+        $results = \AIWAF\Core\BotLists::refresh($allowed, static function (string $url): string {
+            // WordPress's default User-Agent holds the site's address.
+            $response = wp_safe_remote_get($url, ['timeout' => 5, 'redirection' => 0, 'limit_response_size' => 1000001,
+                'user-agent' => 'aiwaf-bot-lists', 'headers' => ['Accept' => 'application/json']]);
+            if (is_wp_error($response)) {
+                throw new \RuntimeException($response->get_error_message()); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Saved as text and escaped when shown.
+            }
+            $code = (int) wp_remote_retrieve_response_code($response);
+            if ($code !== 200) {
+                throw new \RuntimeException('HTTP ' . (int) $code);
+            }
+            return (string) wp_remote_retrieve_body($response);
+        });
+        $failed = array_filter($results);
+    } catch (\Throwable $e) {
+        $failed = ['' => $e->getMessage()];
+    }
+    update_option('aiwaf_wp_bot_lists_result', ['time' => time(), 'failed' => $failed], false);
 }
 
 function train(): string
@@ -254,37 +287,29 @@ function boot(): void
         require_once __DIR__ . '/vendor/autoload.php';
     }
     if (!method_exists(Adapter::class, 'canEditCode') || !method_exists(AIWAF::class, 'recordResponseOnce')
-        || !method_exists(Config::class, 'givenSetting')) {
+        || !method_exists(Config::class, 'givenSetting') || !method_exists(\AIWAF\Core\Env::class, 'useValues')) {
         problem('Install the bundled ZIP with the WordPress-compatible AIWAF PHP dependency.');
         return;
     }
     $dir = privateDirectory();
     if (!$dir) {
-        problem('Set AIWAF_WP_DATA_DIR to a writable directory outside the web root.');
+        problem('The data folder in uploads could not be created or written. Make the uploads folder writable by PHP.');
         return;
     }
-    if (function_exists('is_multisite') && is_multisite() && function_exists('getenv')) {
-        foreach (['AIWAF_RESOURCE_DIR', 'AIWAF_ACCESS_LOG', 'AIWAF_MODEL_PATH', 'AIWAF_TRAINING_STATE_DIR',
-                  'AIWAF_FEATURE_LOG', 'AIWAF_REQUEST_HISTORY_FILE', 'AIWAF_HONEYPOT_STATE_DIR'] as $name) {
-            if (getenv($name) !== false) {
-                problem('Unset shared ' . $name . ' in multisite and configure AIWAF_WP_DATA_DIR instead.');
-                return;
-            }
-        }
-    }
+    \AIWAF\Core\Env::useValues(dataFileSettings($dir));
     $settings = options();
     try {
-        migrate($dir);
+        importNamedFolder($dir);
+        removeUnusedFolder();
         rotateLogs($dir, (int)$settings['days']);
         $probe = $dir . '/.check-' . bin2hex(random_bytes(6));
         if (@file_put_contents($probe, '1') !== 1 || !@unlink($probe)) throw new \RuntimeException();
     } catch (\Throwable $e) {
-        problem('Private storage is not writable or migration failed. Verify AIWAF_WP_DATA_DIR.');
+        problem('The data folder in uploads is not writable. Check its owner and permissions.');
         return;
     }
     $disabled = exclusions($settings);
     $envDefaults = [
-        'AIWAF_RESOURCE_DIR' => $dir,
         'AIWAF_ACCESS_LOG' => $dir . '/aiwaf_access.log',
         'AIWAF_ERROR_LOG' => $settings['logs'] ? '1' : '0',
     ];
@@ -343,6 +368,7 @@ function boot(): void
     add_action('admin_post_aiwaf_export', static fn() => exportEventsAction($dir));
     add_action('admin_post_aiwaf_wizard', static fn() => handleWizardPost($dir));
     add_action('admin_notices', __NAMESPACE__ . '\\deliveryNotice');
+    add_action('admin_notices', __NAMESPACE__ . '\\importNotice');
     if (function_exists('add_filter')) {
         securityHooks($dir, $disabled, Config::toRuntimeConfig()->get('profile') === 'monitor');
         routeHooks($dir);
@@ -353,7 +379,7 @@ function boot(): void
             $monitor = Config::toRuntimeConfig()->get('profile') === 'monitor';
             $ip = \AIWAF\Utils::getClientIp();
             $method = sanitize_text_field(wp_unslash($_SERVER['REQUEST_METHOD'] ?? 'GET'));
-            $path = explode('?', (string) wp_unslash($_SERVER['REQUEST_URI'] ?? '/'), 2)[0]; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- The firewall inspects the raw request; it is never output.
+            $path = explode('?', requestUri(), 2)[0];
             $decision = evaluateCustomPolicy($dir, $settings, $ip, $method, $path);
             if ($decision !== null) {
                 if ($decision['action'] === 'allow') {
@@ -377,9 +403,14 @@ function boot(): void
             train();
         }
     });
+    add_action(BOT_LISTS_CRON, static function () {
+        if (options()['bot_lists']) {
+            refreshBotLists();
+        }
+    });
     add_action('update_option_' . OPTION, __NAMESPACE__ . '\\schedule', 10, 0);
     add_action('add_option_' . OPTION, __NAMESPACE__ . '\\schedule', 10, 0);
-    if ($settings['training'] && !wp_next_scheduled(CRON)) {
+    if (($settings['training'] && !wp_next_scheduled(CRON)) || ($settings['bot_lists'] && !wp_next_scheduled(BOT_LISTS_CRON))) {
         schedule();
     }
     if (defined('WP_CLI') && WP_CLI) {

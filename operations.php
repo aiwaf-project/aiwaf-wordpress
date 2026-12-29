@@ -73,15 +73,16 @@ function recordEvent(string $dir, array $event): void
         }
     }
     $mode = $event['monitor'] ? 'Monitor' : 'Blocked';
-    $rule = substr((string) $event['rule'], 0, 100);
+    $rule = substr(sanitize_text_field((string) $event['rule']), 0, 100);
     $status = (int) $event['status'];
     $time = time();
-    $rawPath = (string) ($event['path'] ?? '/');
+    // Encoded first, so esc_url_raw() has no unusual characters to delete from the record.
+    $rawPath = esc_url_raw(encodeUrlText((string) ($event['path'] ?? '/'))) ?: '/';
     [$cleanPath, $rawQuery] = array_pad(explode('?', $rawPath, 2), 2, '');
     $query = ($settings['privacy_query'] ?? 'strip') === 'redacted' ? substr(redactEventQuery($rawQuery), 0, 240) : '';
     $row = compact('time', 'mode', 'rule', 'status') + [
         'ip' => applyPrivacyIp((string) ($event['ip'] ?? ''), $settings),
-        'method' => substr((string) ($event['method'] ?? 'CLI'), 0, 12),
+        'method' => substr(sanitize_text_field((string) ($event['method'] ?? 'CLI')), 0, 12),
         'path' => substr($cleanPath, 0, 180),
         'query' => $query,
     ];
@@ -254,7 +255,7 @@ function manage(string $dir): void
 {
     if (!current_user_can('manage_options') || sanitize_text_field(wp_unslash($_SERVER['REQUEST_METHOD'] ?? '')) !== 'POST') wp_die(esc_html__('Forbidden', 'aiwaf'), '', ['response'=>403]);
     check_admin_referer('aiwaf_manage');
-    $op = sanitize_key($_POST['operation'] ?? '');
+    $op = sanitize_key(wp_unslash($_POST['operation'] ?? ''));
     $store = StorageBackend::resolve(\AIWAF\Config::toRuntimeConfig());
     if ($op === 'train') {
         train();

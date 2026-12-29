@@ -20,6 +20,7 @@ services:
       - "127.0.0.1::80"
     environment: &wordpress
       WORDPRESS_DB_HOST: db
+      WORDPRESS_DEBUG: "1"
       AIWAF_ERROR_LOG: "1"
       WORDPRESS_DB_NAME: wordpress
       WORDPRESS_DB_USER: wordpress
@@ -27,8 +28,10 @@ services:
       WORDPRESS_CONFIG_EXTRA: |
         define('DISABLE_WP_CRON', true);
         define('WP_HTTP_BLOCK_EXTERNAL', true);
-        // The marker file switches to the default data folder under uploads.
-        if (!is_file('/tmp/aiwaf-use-default')) define('AIWAF_WP_DATA_DIR', '/tmp/aiwaf-data');
+        define('WP_DEBUG_DISPLAY', false);
+        define('WP_DEBUG_LOG', '/tmp/wp-debug.log');
+        // Versions up to 1.0.1 kept their data here; the marker file simulates such a site.
+        if (is_file('/tmp/aiwaf-named-folder')) define('AIWAF_WP_DATA_DIR', '/tmp/aiwaf-data');
         define('FS_METHOD', 'direct');
         // Requests for network.test reach the subdirectory network the tests convert the site into.
         if (($$_SERVER['HTTP_HOST'] ?? '') === 'network.test' && !defined('MULTISITE')) {

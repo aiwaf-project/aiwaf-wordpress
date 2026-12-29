@@ -6,12 +6,23 @@ Monitor mode allows traffic. Test login, editing and checkout before choosing Ba
 
 ## Storage and operations
 
-Set a persistent, private absolute directory in wp-config.php, for example
-`define('AIWAF_WP_DATA_DIR', '/var/lib/aiwaf/site1');`. Give PHP write access and keep it outside all web roots. By default the plugin creates a folder in the main site's uploads named aiwaf-<random hex>, kept in the network option aiwaf_wp_data_folder, with .htaccess and web.config deny rules and an empty index.php. nginx ignores those files: add a location rule that returns 403, or set AIWAF_WP_DATA_DIR. The setup wizard's environment check requests the folder over loopback and warns if it is served. Installs that already have the older .aiwaf-<installation hash> folder beside the document root keep using it. Set the absolute directory explicitly on shared hosts, when CLI and HTTP roots differ, and on containers with persistent volumes. Existing explicit single-site paths are preserved. At first startup the plugin copies missing files from the old site-specific temporary directory without overwriting the destination or deleting the original. The old folder must still exist, use the same authentication salt and installation path, share the new directory's owner, and prohibit group and public writes. Quiesce writes during an upgrade and back up the old state first. If private storage is unavailable the plugin reports it through PHP logging and admin notices. Balanced and strict return HTTP 503. Monitor allows the request. Existing process environment settings for AIWAF_RESOURCE_DIR, AIWAF_ACCESS_LOG and AIWAF_ERROR_LOG take precedence.
+The plugin keeps all its data in one private folder in the main site's uploads, named aiwaf-<random hex>. The name is kept in the network option aiwaf_wp_data_folder, and each site of a network has its own subfolder. The folder gets .htaccess and web.config deny rules and an empty index.php. nginx ignores those files, so add this to the site's server block:
+
+```nginx
+location ~ /uploads/aiwaf-[0-9a-f]+/ { return 403; }
+```
+
+The setup wizard's environment check requests the folder over loopback and warns if it is served. On containers, keep uploads on a persistent volume.
+
+AIWAF_WP_DATA_DIR, which earlier versions used to name another folder, no longer moves the data. If it is still in wp-config.php, the plugin copies that folder's data into uploads once, replacing older copies, and leaves the old folder in place. To bring in data from a test build's folder, set the constant to that folder for one page load, then remove it.
+
+If the data folder can't be written, the plugin reports it through PHP logging and admin notices. Balanced and strict return HTTP 503. Monitor allows the request. Environment variables such as AIWAF_RESOURCE_DIR and AIWAF_MODEL_PATH can't move the plugin's files. AIWAF_ACCESS_LOG (a log to read for training) and AIWAF_ERROR_LOG still take precedence.
 
 PDO SQLite enables shared rate limits and database storage. Without it the plugin uses file storage and disables rate limiting. Use the aiwaf_wp_config filter before plugins_loaded priority 1 to override PHP settings. The library also supports aiwaf_route_options and aiwaf_is_exempt_request.
 
 Daily training is opt-in. It writes aiwaf_access.log with request metadata including IP addresses. The plugin rotates its own files on requests as described below. WP-Cron runs when the site receives traffic. Run `wp aiwaf train` manually to see the training status. The engine may skip training until it has enough data. Deactivation clears the scheduled hook and retains data and settings.
+
+**Update the IP lists of AI search bots and assistants daily** (Settings → AIWAF, off by default) downloads the lists of the AI bots the site allows from openai.com, www.perplexity.ai and claude.com with WP-Cron. The request doesn't include the site's address. Without it, the lists change only with plugin updates. To allow other bots, set `header_validation.allowed_bots` through the aiwaf_wp_config filter.
 
 ## Settings → AIWAF
 
@@ -49,7 +60,7 @@ Country rules use the IPinfo Lite database (about 43 MB, CC BY-SA 4.0), which is
 
 ## Deleting the plugin
 
-Deleting the plugin from Plugins runs uninstall.php on every site: it removes the plugin's options, transients and scheduled events, and the default private data folder. A folder set with AIWAF_WP_DATA_DIR is left in place. Add `define('AIWAF_WP_KEEP_DATA', true);` to wp-config.php first to keep everything.
+Deleting the plugin from Plugins runs uninstall.php on every site: it removes the plugin's options, transients and scheduled events, and the data folder in uploads. A folder named with AIWAF_WP_DATA_DIR in an earlier version is left in place. Add `define('AIWAF_WP_KEEP_DATA', true);` to wp-config.php first to keep everything.
 
 ## Build
 

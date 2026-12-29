@@ -3,26 +3,36 @@ namespace AayushGauba\WordPress;
 
 defined('ABSPATH') || exit;
 
+/**
+ * Sanitize the settings array: numbers are bounded, choices come from fixed lists, and the text
+ * settings (proxies, rules, ranges, countries, webhooks) are sanitized and validated entry by entry
+ * in controlSettings().
+ */
+function sanitizeSettings($value): array
+{
+    $value = is_array($value) ? $value : [];
+    $bounded = static fn($key, $max) => max(0, min($max, (int)($value[$key] ?? 0)));
+    $max = $bounded('max', 10000);
+    $flood = $bounded('flood', 100000);
+    if ($flood && $flood <= ($max ?: 20)) $flood = ($max ?: 20) + 1;
+    if (!$flood && $max) $flood = 2 * $max;
+    if (function_exists('add_settings_error') && hasInvalidProxies(settingLines($value['proxies'] ?? ''))) {
+        add_settings_error(OPTION, 'proxies', __('Some trusted proxies were left out. Use default, cloudflare, IP addresses or CIDR ranges.', 'aiwaf'), 'warning');
+    }
+    return controlSettings($value) + [
+        'rate' => !empty($value['rate']),
+        'max' => $max, 'window' => $bounded('window', 86400), 'flood' => $flood,
+        'days' => max(1, min(90, (int)($value['days'] ?? 14))),
+        'profile' => in_array($value['profile'] ?? '', ['monitor', 'balanced', 'strict'], true)
+            ? $value['profile'] : options()['profile'],
+        'training' => !empty($value['training']),
+        'bot_lists' => !empty($value['bot_lists']),
+        'logs' => !empty($value['logs']),
+    ];
+}
+
 add_action('admin_init', static function () {
-    register_setting(OPTION, OPTION, [
-        'type' => 'array',
-        'sanitize_callback' => static function ($value) {
-            $bounded = static fn($key, $max) => max(0, min($max, (int)($value[$key] ?? 0)));
-            $max = $bounded('max', 10000);
-            $flood = $bounded('flood', 100000);
-            if ($flood && $flood <= ($max ?: 20)) $flood = ($max ?: 20) + 1;
-            if (!$flood && $max) $flood = 2 * $max;
-            return controlSettings((array)$value) + [
-                'rate' => !empty($value['rate']),
-                'max' => $max, 'window' => $bounded('window', 86400), 'flood' => $flood,
-                'days' => max(1, min(90, (int)($value['days'] ?? 14))),
-                'profile' => in_array($value['profile'] ?? '', ['monitor', 'balanced', 'strict'], true)
-                    ? $value['profile'] : options()['profile'],
-                'training' => !empty($value['training']),
-                'logs' => !empty($value['logs']),
-            ];
-        },
-    ]);
+    register_setting(OPTION, OPTION, ['type' => 'array', 'sanitize_callback' => __NAMESPACE__ . '\\sanitizeSettings']);
 });
 
 add_action('admin_menu', static function () use ($dir) {
@@ -38,7 +48,7 @@ add_action('admin_menu', static function () use ($dir) {
             return;
         }
         $settings = options();
-        $event = @file_get_contents($dir . '/last-event.txt', false, null, 0, 256);
+        $event = is_file($dir . '/last-event.txt') ? file_get_contents($dir . '/last-event.txt', false, null, 0, 256) : '';
         $config = \AIWAF\Config::toRuntimeConfig();
         ?>
         <div class="wrap">
@@ -364,6 +374,15 @@ add_action('admin_menu', static function () use ($dir) {
         <p><label><input type="checkbox" name="aiwaf_wp_settings[training]" value="1" <?php checked($settings['training']); ?>> <?php esc_html_e('Record access logs and train daily with WP-Cron', 'aiwaf'); ?></label></p>
         <p class="description"><?php esc_html_e('Logs contain client addresses and request paths. Configure log rotation on your server.', 'aiwaf'); ?></p>
         <p><label><input type="checkbox" name="aiwaf_wp_settings[logs]" value="1" <?php checked($settings['logs']); ?>> <?php esc_html_e('Send firewall messages to the PHP error log', 'aiwaf'); ?></label></p>
+        <h2><?php esc_html_e('AI search bots and assistants', 'aiwaf'); ?></h2>
+        <p><label><input type="checkbox" name="aiwaf_wp_settings[bot_lists]" value="1" <?php checked($settings['bot_lists']); ?>> <?php esc_html_e('Update the IP lists of AI search bots and assistants daily with WP-Cron', 'aiwaf'); ?></label></p>
+        <p class="description"><?php esc_html_e('AIWAF recognises AI search bots and assistants, such as ChatGPT-User, by the addresses their companies publish. The lists it comes with are updated with each release. Tick this to download them daily from openai.com, perplexity.ai and claude.com. No site or visitor data is sent.', 'aiwaf'); ?></p>
+        <?php $botLists = get_option('aiwaf_wp_bot_lists_result', null); if ($settings['bot_lists'] && is_array($botLists)): ?>
+        <p><?php echo esc_html(sprintf(empty($botLists['failed'])
+            ? /* translators: %s: date and time */ __('Last updated %s.', 'aiwaf')
+            : /* translators: %s: date and time */ __('The last update, %s, could not download every list. The earlier ones stay in use for seven days, then the ones that came with the plugin.', 'aiwaf'),
+            (string) wp_date(get_option('date_format', 'Y-m-d') . ' ' . get_option('time_format', 'H:i'), (int) ($botLists['time'] ?? 0)))); ?></p>
+        <?php endif; ?>
         <?php controls($settings); submit_button(); ?>
         </form></div>
         <?php

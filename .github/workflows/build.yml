@@ -19,7 +19,7 @@ permissions:
 
 env:
   # The aiwaf-php release bundled into the plugin. Raise it when a new library release is wanted.
-  AIWAF_PHP_REF: ${{ inputs.aiwaf_php_ref || 'v1.5.0' }}
+  AIWAF_PHP_REF: ${{ inputs.aiwaf_php_ref || 'v1.5.1' }}
 
 jobs:
   build:

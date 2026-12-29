@@ -10,7 +10,7 @@ defined('ABSPATH') || exit;
 
 /**
  * The IPinfo Lite country database isn't in the plugin ZIP (about 43 MB). An administrator downloads it
- * once, from the setup wizard or Settings → AIWAF, to the private data folder. The source and its
+ * once, from the setup wizard or Settings → AIWAF, to the private data folder in uploads. The source and its
  * SHA-256 are fixed at build time in geo-database.php; a download that doesn't match is discarded.
  */
 const GEO_DATABASE_FILE = 'ipinfo_lite.mmdb';
@@ -121,7 +121,10 @@ function deleteGeoDatabase(): void
 {
     $dir = geoDatabaseDirectory();
     if ($dir !== null) {
-        @unlink($dir . '/' . GEO_DATABASE_FILE);
-        @unlink($dir . '/' . GEO_DATABASE_FILE . '.json');
+        foreach ([GEO_DATABASE_FILE, GEO_DATABASE_FILE . '.json'] as $name) {
+            if (is_file($dir . '/' . $name)) {
+                wp_delete_file($dir . '/' . $name);
+            }
+        }
     }
 }

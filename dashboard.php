@@ -61,7 +61,7 @@ function traffic(string $dir, string $metric, int $days): void
         return;
     }
     try {
-        $stats = json_decode((string)@file_get_contents($file), true) ?: [];
+        $stats = is_file($file) ? (json_decode((string) file_get_contents($file), true) ?: []) : [];
         $today = gmdate('Y-m-d');
         $stats[$today][$metric] = ($stats[$today][$metric] ?? 0) + $amount;
         $tmp = $file . '.' . bin2hex(random_bytes(6));
@@ -79,7 +79,7 @@ function traffic(string $dir, string $metric, int $days): void
 /** @return array<string, array{requests?:int, events?:int}> Daily counts by UTC date. */
 function trafficStats(string $dir): array
 {
-    $stats = json_decode((string)@file_get_contents($dir.'/traffic.json'), true) ?: [];
+    $stats = is_file($dir.'/traffic.json') ? (json_decode((string) file_get_contents($dir.'/traffic.json'), true) ?: []) : [];
     $pdo = eventDb($dir);
     if ($pdo !== null) {
         try {
@@ -193,8 +193,8 @@ function controlSettings(array $value): array
         ? $value['privacy_query'] : 'strip';
     $proxyHeader = in_array($value['proxy_header'] ?? '', ['auto', 'x-forwarded-for', 'x-real-ip'], true)
         ? $value['proxy_header'] : 'auto';
-    $slack = trim((string)($value['slack_webhook'] ?? ''));
-    $webhook = trim((string)($value['webhook_url'] ?? ''));
+    $slack = esc_url_raw(settingLines($value['slack_webhook'] ?? ''));
+    $webhook = esc_url_raw(settingLines($value['webhook_url'] ?? ''));
     return [
         'alerts' => !empty($value['alerts']),
         'alert_login_threshold' => max(1, min(100, (int)($value['alert_login_threshold'] ?? 5))),
@@ -204,7 +204,7 @@ function controlSettings(array $value): array
         'webhook_url' => $webhook !== '' ? (validateWebhookUrl($webhook) ?? '') : '',
         'privacy_ip' => $privacyIp,
         'privacy_query' => $privacyQuery,
-        'proxies' => substr(trim((string)($value['proxies'] ?? '')), 0, 500),
+        'proxies' => sanitizeProxies(settingLines($value['proxies'] ?? '')),
         'proxy_header' => $proxyHeader,
         'geo_enabled' => !empty($value['geo_enabled']),
         'geo_block' => parseCountryCodes(settingLines($value['geo_block'] ?? '')),

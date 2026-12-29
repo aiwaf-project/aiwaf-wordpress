@@ -57,7 +57,7 @@ function inspectModelConfidence(string $modelPath): array
 
 /**
  * The model the engine uses, as a file to read. With file storage that's ModelStorage::path(),
- * which follows AIWAF_MODEL_PATH and AIWAF_RESOURCE_DIR. With database storage
+ * which boot() fixes to the data folder. With database storage
  * (AIWAF_MODEL_STORAGE=db) the stored model is exported to a file in $dir. Null when there's none.
  */
 function activeModelFile(string $dir): ?string
@@ -180,7 +180,12 @@ function rollbackModel(string $dir, string $id): bool
             $forest->importArtifact(is_array($artifact) ? $artifact : []);
             $storage::save($forest, \AIWAF\Config::toRuntimeConfig());
         } else {
+            // The plugin fixes this path to its data folder; never write a model anywhere else.
             $target = $storage::path();
+            $folder = realpath(dirname($target));
+            if ($folder === false || !str_starts_with($folder . '/', realpath($dir) . '/')) {
+                return false;
+            }
             $tmp = $target . '.' . bin2hex(random_bytes(6));
             if (!@copy($snapshot, $tmp)) {
                 return false;

@@ -4,17 +4,28 @@ if (PHP_SAPI !== 'cli-server' || !getenv('AIWAF_TEST_URL')) exit;
 define('ABSPATH', getcwd() . '/');
 define('WP_CONTENT_DIR', ABSPATH . 'wp-content');
 define('DAY_IN_SECONDS', 86400);
+define('MINUTE_IN_SECONDS', 60);
 $scenario = $_SERVER['HTTP_SCENARIO'] ?? 'request';
 if ($scenario === 'bypass') define('AIWAF_WP_BYPASS', true);
 function wp_die($text, $title, $args) { http_response_code($args['response']); exit($text); }
-define('AIWAF_WP_DATA_DIR', in_array($scenario, ['unsafe','failed'], true) ? ABSPATH : dirname(getcwd()) . '/state');
+// The data folder is always in uploads; 'unsafe' and 'failed' have an uploads folder that can't be used.
+const DATA_NAME = 'aiwaf-0123456789abcdef01234567';
+define('UPLOADS_DIR', in_array($scenario, ['unsafe','failed'], true) ? '/proc/uploads' : dirname(getcwd()) . '/uploads');
+define('DATA_DIR', UPLOADS_DIR . '/' . DATA_NAME);
+function wp_upload_dir($time = null, $create = true) { return ['basedir' => UPLOADS_DIR, 'baseurl' => '/uploads']; }
+function wp_mkdir_p($dir) { return is_dir($dir) || @mkdir($dir, 0755, true) || is_dir($dir); }
+function wp_delete_file($file) { @unlink($file); }
+function is_multisite() { return false; }
+function get_site_option($name, $default = false) { return $name === 'aiwaf_wp_data_folder' ? DATA_NAME : $default; }
+function esc_url_raw($url) { return preg_replace('~[^a-z0-9-\~+_.?#=!&;,/:%@$|*\'()\[\]]~i', '', (string) $url); }
 foreach ((require __DIR__ . '/cases.php')['files'] as $file) {
     if (!is_dir(dirname(ABSPATH . $file))) mkdir(dirname(ABSPATH . $file), 0700, true);
     touch(ABSPATH . $file);
 }
 $_SERVER['REMOTE_ADDR'] = '203.0.113.' . (int) ($_SERVER['HTTP_CLIENT_ID'] ?? 200);
 $settings = ['profile' => $_SERVER['HTTP_PROFILE'] ?? 'monitor',
-             'training' => in_array($scenario, ['cron', 'record'], true)];
+             'training' => in_array($scenario, ['cron', 'record'], true),
+             'bot_lists' => $scenario === 'bot-lists'];
 if ($scenario === 'unsafe') $settings['profile'] = 'monitor';
 if ($scenario === 'exceptions') $settings['exceptions'] = ['/allowed'=>['ip_keyword_block']];
 if ($scenario === 'disabled') $settings['disabled'] = ['ip_keyword_block'];
@@ -41,8 +52,18 @@ function current_user_can($cap, $id = null) {
 }
 function wp_verify_nonce($nonce, $action) { return $nonce === 'abc123' && $action === 'wp_rest'; }
 function wp_schedule_event($time, $interval, $hook) { $GLOBALS['schedule'][] = [$interval, $hook]; }
-function wp_next_scheduled($hook) { return !empty($GLOBALS['schedule']); }
-function wp_clear_scheduled_hook($hook) { $GLOBALS['schedule'] = []; }
+function wp_next_scheduled($hook) { return in_array($hook, array_column($GLOBALS['schedule'] ?? [], 1), true); }
+function wp_clear_scheduled_hook($hook) {
+    $GLOBALS['schedule'] = array_values(array_filter($GLOBALS['schedule'] ?? [], static fn($event) => $event[1] !== $hook));
+}
+function wp_safe_remote_get($url, $args) {
+    $GLOBALS['asked'][$url] = $args['user-agent'];
+    return str_contains($url, 'perplexity') ? ['code' => 503, 'body' => '']
+        : ['code' => 200, 'body' => '{"prefixes":[{"ipv4Prefix":"8.8.8.0/24"}]}'];
+}
+function is_wp_error($response) { return false; }
+function wp_remote_retrieve_response_code($response) { return $response['code']; }
+function wp_remote_retrieve_body($response) { return $response['body']; }
 function add_options_page($title, $name, $cap, $slug, $callback) { $GLOBALS['page'] = $callback; }
 function register_setting($group, $name, $args) { $GLOBALS['sanitize'] = $args['sanitize_callback']; }
 function esc_html($text) { return htmlspecialchars((string)$text, ENT_QUOTES); }
@@ -86,9 +107,19 @@ if ($scenario === 'cron') {
     echo json_encode([$before, $schedule, $saved['aiwaf_wp_last_training']]);
     return;
 }
+if ($scenario === 'bot-lists') {
+    do_action('update_option_aiwaf_wp_settings');
+    $before = $schedule;
+    do_action('aiwaf_wp_bot_lists');
+    $lists = json_decode((string) file_get_contents(DATA_DIR . '/bot_lists.json'), true)['lists'];
+    unlink(DATA_DIR . '/bot_lists.json');
+    $deactivate();
+    echo json_encode([$before, $schedule, $asked, array_keys($lists), $saved['aiwaf_wp_bot_lists_result']['failed']]);
+    return;
+}
 if ($scenario === 'sanitize') {
     do_action('admin_init');
-    echo json_encode([$sanitize(['profile'=>'bad']), $sanitize(['profile'=>'strict','training'=>'1'])]);
+    echo json_encode([$sanitize(['profile'=>'bad']), $sanitize(['profile'=>'strict','training'=>'1','bot_lists'=>'1'])]);
     return;
 }
 if (in_array($scenario, ['admin', 'subscriber'], true)) {
@@ -100,7 +131,7 @@ do_action('init');
 do_action('shutdown');
 if ($scenario === 'record') {
     do_action('shutdown');
-    echo count(file(AIWAF_WP_DATA_DIR . '/aiwaf_access.log'));
+    echo count(file(DATA_DIR . '/aiwaf_access.log'));
     return;
 }
 echo 'allowed';
