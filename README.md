@@ -68,7 +68,7 @@ The Composer dependency is aayushgauba/aiwaf 1.5 or later, which adds the WordPr
 
     python3 build.py /path/to/aiwaf-php
 
-The release build prefixes AIWAF and PhpParser under AiwafWpVendor and verifies loading alongside conflicting class definitions. This isolation applies to the ZIP. The bundled library is labelled with the version at the top of the checkout's CHANGELOG. The build resolves local Composer packages without Packagist, includes the bundled GeoIP database and licenses, and checks the adapter API. Install the ZIP, not the unbuilt source tree. A host Composer autoloader can also supply compatible classes.
+The release build prefixes AIWAF under AiwafWpVendor, leaves out the library's command-line tools, source analysis and code for other frameworks, and verifies loading alongside conflicting class definitions. This isolation applies to the ZIP. The bundled library is labelled with the version at the top of the checkout's CHANGELOG. The build resolves local Composer packages without Packagist, includes the bundled GeoIP database and licenses, and checks the adapter API. Install the ZIP, not the unbuilt source tree. A host Composer autoloader can also supply compatible classes.
 
 Plugin code is GPL-3.0-or-later. Bundled dependencies retain their own licenses and notices.
 

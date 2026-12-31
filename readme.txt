@@ -4,7 +4,7 @@ Tags: firewall, security, waf, brute force, rate limiting
 Requires at least: 6.6
 Tested up to: 7.2
 Requires PHP: 8.3
-Stable tag: 1.0.2
+Stable tag: 1.0.3
 License: GPL-3.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -62,6 +62,9 @@ The plugin contacts outside services only when an administrator turns the featur
 * **Email.** Alerts go through WordPress's own mailer, to the site's administration address.
 
 == Changelog ==
+
+= 1.0.3 =
+* Smaller download: library code the plugin doesn't use is left out, the PHP-Parser package included.
 
 = 1.0.2 =
 * Data is now always kept in the private folder under uploads. AIWAF_WP_DATA_DIR is no longer used: its data is copied over once and the old folder is left in place.

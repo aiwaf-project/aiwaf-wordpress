@@ -23,18 +23,20 @@ with tempfile.TemporaryDirectory() as tmp:
         shutil.copytree(root / "assets", plugin / "assets")
     config = json.loads((root / "composer.json").read_text())
     config["repositories"] = [{"packagist.org": False}]
-    installed = json.loads((lib / "vendor/composer/installed.json").read_text())["packages"]
-    parser = next(p for p in installed if p["name"] == "nikic/php-parser")
     # The checkout's own version, from the newest CHANGELOG heading, not the last git tag: a checkout
     # being prepared for a release is newer than its last tag, and composer.json requires that release.
     heading = re.search(r"^## (\d+\.\d+\.\d+)", (lib / "CHANGELOG.md").read_text(), re.M)
     if not heading:
         sys.exit("No version heading in " + str(lib / "CHANGELOG.md"))
     tag = heading.group(1)
-    # Only what the plugin loads: the command-line tools in bin/ and cli/ are left out.
+    # Only what the plugin can use. Left out: the command-line tools in bin/ and cli/, the source-code
+    # analysis behind them, which alone needs nikic/php-parser, and the code for other frameworks.
+    unused = ["Frameworks/Laravel", "Frameworks/Symfony", "Frameworks/Psr15", "Frameworks/RequestGlobals.php"] + [
+        f"Core/{name}.php" for name in ["ApiDetection", "ApiDetectionResult", "AuthDetection", "AuthDetectionResult",
+                                        "InjectionAnalysis", "InputSchema", "LaravelRoutes", "MethodInference",
+                                        "ProjectIndex", "RequestDeclarations", "RouteShell"]]
     for name, source, version, files in [
         ("aayushgauba/aiwaf", lib, tag + "+local", ["src", "LICENSE", "NOTICE", "licenses", "composer.json"]),
-        ("nikic/php-parser", lib / "vendor/nikic/php-parser", parser["version"], ["lib", "LICENSE", "composer.json"])
     ]:
         package = stage / name
         package.mkdir(parents=True)
@@ -45,6 +47,15 @@ with tempfile.TemporaryDirectory() as tmp:
             else:
                 shutil.copy(src, package)
         if name == "aayushgauba/aiwaf":
+            for item in unused:
+                path = package / "src" / item
+                shutil.rmtree(path) if path.is_dir() else path.unlink()
+            # Fails the build if a later library release uses one of them in code that stays.
+            gone = re.compile(r"PhpParser|\b(?:" + "|".join(Path(item).stem for item in unused if item.startswith("Core/")) + r")::"
+                              r"|Frameworks\\+(?:Laravel|Symfony|Psr15|RequestGlobals)")
+            for path in package.rglob("*.php"):
+                if found := gone.search(path.read_text()):
+                    sys.exit(f"{path.relative_to(package)} uses {found.group()}, which the plugin leaves out")
             # The country database (about 43 MB) is downloaded from the settings instead: record its
             # source, pinned to the release tag, and its checksum.
             database = package / "src/geolock/ipinfo_lite.mmdb"
@@ -71,7 +82,9 @@ with tempfile.TemporaryDirectory() as tmp:
         metadata = json.loads((package / "composer.json").read_text())
         metadata["autoload"]["psr-4"] = {"AiwafWpVendor\\" + k:v for k,v in metadata["autoload"]["psr-4"].items()}
         metadata["autoload"].pop("files", None)
-        metadata.pop("bin", None)
+        for key in ["bin", "extra", "suggest", "require-dev", "autoload-dev", "scripts", "archive"]:
+            metadata.pop(key, None)
+        metadata["require"].pop("nikic/php-parser", None)
         (package / "composer.json").write_text(json.dumps(metadata))
         subprocess.run(["php", root / "scope.php", *package.rglob("*.php")], check=True)
         config["repositories"].append({"type": "path", "url": "../" + name,
@@ -83,9 +96,10 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copy(root / "composer.json", plugin)
     (plugin / "composer.lock").unlink()
     subprocess.run(["php", "-r", r"""namespace AIWAF { class AIWAF {} }
-        namespace PhpParser { class ParserFactory {} }
         namespace { require 'vendor/autoload.php';
-        if (!class_exists(AiwafWpVendor\PhpParser\ParserFactory::class)) exit(1);
+        foreach (array_keys(require 'vendor/composer/autoload_classmap.php') as $class) {
+            if (str_starts_with($class, 'AiwafWpVendor') && !str_contains($class, 'WebSocket')) class_exists($class);
+        }
         if (!method_exists(AiwafWpVendor\AIWAF\Frameworks\WordPress\AiwafWordPressAdapter::class, 'canEditCode')
             || !method_exists(AiwafWpVendor\AIWAF\AIWAF::class, 'recordResponseOnce')) exit(1); }"""], cwd=plugin, check=True)
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
